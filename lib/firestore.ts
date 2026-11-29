@@ -1565,6 +1565,7 @@ export interface JobData {
   assignedTechnicianName?: string;
   services?: JobServiceItem[];
   estimatedCost: number;
+  estimatedCostMax?: number | null;
   advancePaid: number;
   expectedDeliveryDate?: Date | null;
 }
@@ -1797,7 +1798,7 @@ const JOB_EDITABLE_FIELDS = [
   "deviceType", "deviceTypeOther", "brand", "model", "serialNo", "color", "parts",
   "faultDescription", "accessories", "accessoriesOther", "physicalCondition", "specialNotes",
   "assignedTechnicianId", "assignedTechnicianName", "services",
-  "estimatedCost", "advancePaid", "expectedDeliveryDate",
+  "estimatedCost", "estimatedCostMax", "advancePaid", "expectedDeliveryDate",
 ] as const;
 
 export async function adminUpdateJob(

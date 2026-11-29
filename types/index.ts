@@ -696,6 +696,15 @@ export function jobBillableServices(
   return lines;
 }
 
+// "Rs. 5,000 – 7,000" when the job has a range, otherwise "Rs. 5,000".
+// A max that is missing or not above the min is shown as a single price.
+export function formatJobEstimate(job?: { estimatedCost?: number | null; estimatedCostMax?: number | null } | null): string {
+  const min = Number(job?.estimatedCost) || 0;
+  const max = Number(job?.estimatedCostMax) || 0;
+  if (max > min) return `Rs. ${min.toLocaleString("en-US")} – ${max.toLocaleString("en-US")}`;
+  return `Rs. ${min.toLocaleString("en-US")}`;
+}
+
 export type JobStatus = "pending" | "ongoing" | "done" | "ready" | "delivered" | "unrepairable";
 
 export interface JobStatusEntry {
@@ -736,7 +745,11 @@ export interface Job {
   assignedTechnicianId?: string | null;
   assignedTechnicianName?: string;
   services?: JobServiceItem[];
+  // Lower end of the estimate. Every cost/balance calculation uses this.
   estimatedCost: number;
+  // Optional upper end, for quoting a range (e.g. Rs. 5,000 – 7,000).
+  // Jobs saved before ranges existed have no value here and show a single price.
+  estimatedCostMax?: number | null;
   advancePaid: number;
   expectedDeliveryDate?: any;
   status: JobStatus;

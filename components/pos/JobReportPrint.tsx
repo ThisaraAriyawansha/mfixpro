@@ -1,5 +1,5 @@
 import React from "react";
-import { jobServicesTotal } from "@/types";
+import { jobServicesTotal, formatJobEstimate } from "@/types";
 import type { ShopSettings, JobServiceItem, JobDevicePart, JobStatusEntry } from "@/types";
 
 // A full, staff/customer-friendly A4 report of a single job: every field,
@@ -298,7 +298,7 @@ export default function JobReportPrint({ job, shop }: JobReportPrintProps) {
         <div style={{ display: "flex", justifyContent: "flex-end", breakInside: "avoid" }}>
           <div style={{ width: "95mm" }}>
             {[
-              ["Estimated cost (at intake)", rs(job.estimatedCost)],
+              ["Estimated cost (at intake)", formatJobEstimate(job)],
               ...(services.length > 0 ? [["Services total", rs(servicesTotal)]] : []),
               ["Final repair cost", job.repairCost != null ? rs(job.repairCost) : `${rs(finalCost)} (not finalised)`],
               ["Less: advance paid", `- ${rs(advance)}`],

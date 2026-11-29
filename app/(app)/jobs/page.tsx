@@ -8,7 +8,7 @@ import {
 import { flushSync } from "react-dom";
 import { useCustomerSearch } from "@/hooks/useCustomerSearch";
 import type { Customer, JobStatus, JobServiceItem, JobDevicePart, UserProfile, ShopSettings } from "@/types";
-import { jobServicesTotal } from "@/types";
+import { jobServicesTotal, formatJobEstimate } from "@/types";
 import {
   Search, Printer, Eye, X, Plus, Wrench, Download, FileDown, FileText, Pencil, RotateCcw, Trash2,
 } from "lucide-react";
@@ -102,9 +102,27 @@ function emptyForm() {
     assignedTechnicianName: "",
     services: [] as JobServiceItem[],
     estimatedCost: 0,
+    estimatedCostMax: 0,
     advancePaid: 0,
     expectedDeliveryDate: "",
   };
+}
+
+// Upper end of the estimate to save: null unless it is above the lower end,
+// so a single-price job stays exactly as jobs were saved before ranges.
+function estimateMaxToSave(min: unknown, max: unknown): number | null {
+  const lo = Number(min) || 0;
+  const hi = Number(max) || 0;
+  return hi > lo ? hi : null;
+}
+
+// "Rs. 2,000 – 4,000" balance when a range is quoted, else a single figure.
+function balanceLabel(min: unknown, max: unknown, advance: unknown): string {
+  const adv = Number(advance) || 0;
+  const lo = Math.max(0, (Number(min) || 0) - adv);
+  const hiRaw = estimateMaxToSave(min, max);
+  if (hiRaw == null) return `Rs. ${lo.toLocaleString()}`;
+  return `Rs. ${lo.toLocaleString()} – ${Math.max(0, hiRaw - adv).toLocaleString()}`;
 }
 
 // Drops rows left without a part name and trims the rest before saving.
@@ -619,6 +637,7 @@ export default function JobsPage() {
         assignedTechnicianName: form.assignedTechnicianName,
         services: form.services,
         estimatedCost: Number(form.estimatedCost) || 0,
+        estimatedCostMax: estimateMaxToSave(form.estimatedCost, form.estimatedCostMax),
         advancePaid: Number(form.advancePaid) || 0,
         expectedDeliveryDate: form.expectedDeliveryDate ? new Date(`${form.expectedDeliveryDate}T00:00:00`) : null,
       }, customJobNo);
@@ -684,6 +703,7 @@ export default function JobsPage() {
       assignedTechnicianName: viewJob.assignedTechnicianName || "",
       services: viewJob.services || [],
       estimatedCost: viewJob.estimatedCost || 0,
+      estimatedCostMax: viewJob.estimatedCostMax || 0,
       advancePaid: viewJob.advancePaid || 0,
       expectedDeliveryDate: toDateInputValue(viewJob.expectedDeliveryDate),
     });
@@ -722,6 +742,7 @@ export default function JobsPage() {
           assignedTechnicianName: editJobForm.assignedTechnicianName,
           services: editJobForm.services,
           estimatedCost: Number(editJobForm.estimatedCost) || 0,
+          estimatedCostMax: estimateMaxToSave(editJobForm.estimatedCost, editJobForm.estimatedCostMax),
           advancePaid: Number(editJobForm.advancePaid) || 0,
           expectedDeliveryDate: editJobForm.expectedDeliveryDate ? new Date(`${editJobForm.expectedDeliveryDate}T00:00:00`) : null,
         },
@@ -825,7 +846,7 @@ export default function JobsPage() {
             csvEscape([job.customerPhone, job.customerPhone2].filter(Boolean).join(" / ")),
             csvEscape(device),
             csvEscape(STATUS_LABEL[job.status as JobStatus] ?? job.status),
-            csvEscape(job.estimatedCost),
+            csvEscape(formatJobEstimate(job).replace(/^Rs\. /, "")),
             csvEscape(job.repairCost ?? ""),
             csvEscape(entry.createdAt ? formatDate(entry.createdAt) : ""),
             csvEscape(entry.status ? STATUS_LABEL[entry.status as JobStatus] ?? entry.status : ""),
@@ -985,7 +1006,7 @@ export default function JobsPage() {
                   <td className="px-4 py-3 text-zinc-600">{job.customerName}</td>
                   <td className="px-4 py-3 text-zinc-600">{job.deviceType === "Other" ? job.deviceTypeOther : job.deviceType}</td>
                   <td className="px-4 py-3 text-zinc-500 text-xs">{formatDate(job.createdAt)}</td>
-                  <td className="px-4 py-3 font-medium text-ink">Rs. {job.estimatedCost?.toLocaleString()}</td>
+                  <td className="px-4 py-3 font-medium text-ink">{formatJobEstimate(job)}</td>
                   <td className="px-4 py-3">
                     <span className={`badge ${STATUS_BADGE[job.status as JobStatus] ?? "badge-default"}`}>
                       {STATUS_LABEL[job.status as JobStatus] ?? job.status}
@@ -1243,7 +1264,14 @@ export default function JobsPage() {
                 </div>
                 <div>
                   <label className="text-xs text-zinc-500 uppercase tracking-wider mb-1 block">Estimated Cost (Rs.)</label>
-                  <input type="number" min={0} className="nexora-input" value={form.estimatedCost || ""} placeholder="0" onChange={(e) => setForm((f) => ({ ...f, estimatedCost: Number(e.target.value) || 0 }))} />
+                  <div className="flex items-center gap-2">
+                    <input type="number" min={0} className="nexora-input" value={form.estimatedCost || ""} placeholder="From" onChange={(e) => setForm((f) => ({ ...f, estimatedCost: Number(e.target.value) || 0 }))} />
+                    <span className="text-zinc-400 text-sm">to</span>
+                    <input type="number" min={0} className="nexora-input" value={form.estimatedCostMax || ""} placeholder="To (optional)" onChange={(e) => setForm((f) => ({ ...f, estimatedCostMax: Number(e.target.value) || 0 }))} />
+                  </div>
+                  {form.estimatedCostMax > 0 && form.estimatedCostMax <= form.estimatedCost && (
+                    <p className="text-xs text-zinc-400 mt-1">"To" must be higher than "From" — it will be ignored.</p>
+                  )}
                 </div>
                 <div>
                   <label className="text-xs text-zinc-500 uppercase tracking-wider mb-1 block">Advance Paid (Rs.)</label>
@@ -1253,7 +1281,7 @@ export default function JobsPage() {
 
               <div className="flex justify-between text-sm border-t border-zinc-100 pt-3">
                 <span className="text-zinc-500">Balance (Rs.)</span>
-                <span className="font-medium">Rs. {Math.max(0, (Number(form.estimatedCost) || 0) - (Number(form.advancePaid) || 0)).toLocaleString()}</span>
+                <span className="font-medium">{balanceLabel(form.estimatedCost, form.estimatedCostMax, form.advancePaid)}</span>
               </div>
 
               {saveError && <p className="text-sm text-red-600">{saveError}</p>}
@@ -1436,7 +1464,7 @@ export default function JobsPage() {
                 <div className="space-y-2.5 text-sm">
                   <div className="flex justify-between gap-3">
                     <span className="text-zinc-500">Estimated Cost</span>
-                    <span className="font-medium">Rs. {(viewJob.estimatedCost ?? 0).toLocaleString()}</span>
+                    <span className="font-medium">{formatJobEstimate(viewJob)}</span>
                   </div>
                   <div className="flex justify-between gap-3">
                     <span className="text-zinc-500">Advance Paid</span>
@@ -1717,7 +1745,14 @@ export default function JobsPage() {
                 </div>
                 <div>
                   <label className="text-xs text-zinc-500 uppercase tracking-wider mb-1 block">Estimated Cost (Rs.)</label>
-                  <input type="number" min={0} className="nexora-input" value={editJobForm.estimatedCost || ""} placeholder="0" onChange={(e) => setEditJobForm((f) => ({ ...f, estimatedCost: Number(e.target.value) || 0 }))} />
+                  <div className="flex items-center gap-2">
+                    <input type="number" min={0} className="nexora-input" value={editJobForm.estimatedCost || ""} placeholder="From" onChange={(e) => setEditJobForm((f) => ({ ...f, estimatedCost: Number(e.target.value) || 0 }))} />
+                    <span className="text-zinc-400 text-sm">to</span>
+                    <input type="number" min={0} className="nexora-input" value={editJobForm.estimatedCostMax || ""} placeholder="To (optional)" onChange={(e) => setEditJobForm((f) => ({ ...f, estimatedCostMax: Number(e.target.value) || 0 }))} />
+                  </div>
+                  {editJobForm.estimatedCostMax > 0 && editJobForm.estimatedCostMax <= editJobForm.estimatedCost && (
+                    <p className="text-xs text-zinc-400 mt-1">"To" must be higher than "From" — it will be ignored.</p>
+                  )}
                 </div>
                 <div>
                   <label className="text-xs text-zinc-500 uppercase tracking-wider mb-1 block">Advance Paid (Rs.)</label>

@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState, useRef } from "react";
 import { getProducts, getCustomerByPhone, addCustomer, createSale, getBatches, getAvailableUnits, getMainCategories, getSubCategories, getCurrentOpenShift, openShift, closeShift, getJobsByStatus, updateJobStatus, getServices } from "@/lib/firestore";
-import { Product, Customer, CartItem, MainCategory, SubCategory, Shift, SalePaymentMethod, SalePaymentSplit, SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, jobServicesTotal, jobBillableServices, Service, JobServiceItem } from "@/types";
+import { Product, Customer, CartItem, MainCategory, SubCategory, Shift, SalePaymentMethod, SalePaymentSplit, SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, jobServicesTotal, jobBillableServices, formatJobEstimate, Service, JobServiceItem } from "@/types";
 import { Search, Plus, Minus, Trash2, Printer, User, X, Check, Download, Mail, Wallet, Lock, Wrench, Package, Hammer, Edit2 } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { useCustomerSearch } from "@/hooks/useCustomerSearch";
@@ -75,6 +75,9 @@ export default function SalesPage() {
   const [billableJobs, setBillableJobs] = useState<any[]>([]);
   const [jobsLoaded, setJobsLoaded] = useState(false);
   const [attachedJob, setAttachedJob] = useState<any | null>(null);
+  // Final-cost prompt shown when a job is picked: the cashier sees the
+  // estimate (or range) and the advance, then confirms the final price.
+  const [jobCostPrompt, setJobCostPrompt] = useState<{ job: any; value: string } | null>(null);
   const [showJobPicker, setShowJobPicker] = useState(false);
   const [jobSearch, setJobSearch] = useState("");
 
@@ -335,15 +338,44 @@ export default function SalesPage() {
       ).slice(0, 20)
     : billableJobs.slice(0, 20);
 
-  const selectJob = (job: any) => {
-    setAttachedJob(job);
+  // Pre-fill: the Repair Cost if one was set, else the services total, else
+  // a single-price estimate. A range with nothing else is left blank so the
+  // cashier must type the agreed price.
+  const openJobCostPrompt = (job: any) => {
+    const services = job.services || [];
+    const hasRange = (Number(job.estimatedCostMax) || 0) > (Number(job.estimatedCost) || 0);
+    const prefill =
+      job.repairCost != null ? job.repairCost
+      : services.length > 0 ? jobServicesTotal(services)
+      : hasRange ? ""
+      : job.estimatedCost || "";
+    setJobCostPrompt({ job, value: prefill === "" ? "" : String(prefill) });
+  };
+
+  const confirmJobCost = () => {
+    if (!jobCostPrompt) return;
+    const finalCost = Number(jobCostPrompt.value);
+    if (jobCostPrompt.value === "" || !(finalCost >= 0)) return;
+    // repairCost drives jobBillableServices (lines + advance deduction); the
+    // original is kept so checkout knows whether to save a new final cost.
+    const original = jobCostPrompt.job.posOriginalRepairCost !== undefined
+      ? jobCostPrompt.job.posOriginalRepairCost
+      : jobCostPrompt.job.repairCost ?? null;
+    const job = jobCostPrompt.job;
+    const isNewAttach = attachedJob?.id !== job.id;
+    setAttachedJob({ ...job, repairCost: finalCost, posOriginalRepairCost: original });
+    setJobCostPrompt(null);
     // If this job's customer already has a loyalty account, select it too —
     // otherwise the job's own name/phone/email are used at checkout.
-    if (job.customerPhone) {
+    if (isNewAttach && job.customerPhone) {
       getCustomerByPhone(job.customerPhone)
         .then((match) => { if (match) setSelectedCustomer(match as Customer); })
         .catch(() => {});
     }
+  };
+
+  const selectJob = (job: any) => {
+    openJobCostPrompt(job);
     setShowJobPicker(false);
     setJobSearch("");
   };
@@ -754,7 +786,12 @@ export default function SalesPage() {
         try {
           await updateJobStatus(
             attachedJob.id,
-            { status: "delivered", note: `Delivered & billed via POS — Invoice ${result.invoiceNo}` },
+            {
+              status: "delivered",
+              note: `Delivered & billed via POS — Invoice ${result.invoiceNo}`,
+              // Save the final cost confirmed at the POS on the job itself.
+              ...(attachedJob.repairCost !== attachedJob.posOriginalRepairCost ? { repairCost: attachedJob.repairCost } : {}),
+            },
             { uid: user!.uid, name: userDisplayName || user?.email || "Cashier" }
           );
           setBillableJobs(prev => prev.filter(j => j.id !== attachedJob.id));
@@ -1053,7 +1090,13 @@ export default function SalesPage() {
               </span>
               <button onClick={detachJob}><X size={13} className="text-zinc-400" /></button>
             </div>
-            <p className="text-xs text-zinc-500 mb-2">{attachedJob.customerName} · {attachedJob.deviceType === "Other" ? attachedJob.deviceTypeOther : attachedJob.deviceType}</p>
+            <p className="text-xs text-zinc-500 mb-1">{attachedJob.customerName} · {attachedJob.deviceType === "Other" ? attachedJob.deviceTypeOther : attachedJob.deviceType}</p>
+            <div className="flex items-center justify-between text-xs text-zinc-500 mb-2">
+              <span>Estimate {formatJobEstimate(attachedJob)} · Advance Rs. {(Number(attachedJob.advancePaid) || 0).toLocaleString()}</span>
+              <button onClick={() => openJobCostPrompt(attachedJob)} className="flex items-center gap-1 text-zinc-500 hover:text-ink shrink-0" title="Change final cost">
+                <Edit2 size={11} /> Final cost
+              </button>
+            </div>
             {attachedJobServices.length === 0 ? (
               <p className="text-xs text-zinc-400">No services or repair cost recorded on this job.</p>
             ) : (
@@ -1478,7 +1521,11 @@ export default function SalesPage() {
                         <p className="text-sm font-medium">{j.jobNo} · {j.customerName}</p>
                         <p className="text-xs text-zinc-400 truncate">{j.customerPhone} · {j.deviceType === "Other" ? j.deviceTypeOther : j.deviceType}</p>
                       </div>
-                      <span className="text-xs font-medium shrink-0">Rs. {jobServicesTotal(jobBillableServices(j)).toLocaleString()}</span>
+                      <span className="text-xs font-medium shrink-0">
+                        {j.repairCost == null && (Number(j.estimatedCostMax) || 0) > (Number(j.estimatedCost) || 0)
+                          ? `Est. ${formatJobEstimate(j)}`
+                          : `Rs. ${jobServicesTotal(jobBillableServices(j)).toLocaleString()}`}
+                      </span>
                     </button>
                   ))
                 )}
@@ -1487,6 +1534,70 @@ export default function SalesPage() {
           </div>
         </div>
       )}
+
+      {/* Final cost prompt — shown when a job is picked for billing */}
+      {jobCostPrompt && (() => {
+        const job = jobCostPrompt.job;
+        const advance = Number(job.advancePaid) || 0;
+        const services: JobServiceItem[] = job.services || [];
+        const finalCost = Number(jobCostPrompt.value) || 0;
+        const valid = jobCostPrompt.value !== "" && Number(jobCostPrompt.value) >= 0;
+        const balance = finalCost - advance;
+        return (
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+            <div className="bg-white rounded-xl w-full max-w-sm mx-4">
+              <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-100">
+                <h2 className="font-prata text-base">Final Cost · {job.jobNo}</h2>
+                <button onClick={() => setJobCostPrompt(null)}><X size={16} className="text-zinc-400" /></button>
+              </div>
+              <div className="p-4 space-y-3">
+                <div className="space-y-1.5 text-sm">
+                  <div className="flex justify-between">
+                    <span className="text-zinc-500">Estimated cost</span>
+                    <span className="font-medium">{formatJobEstimate(job)}</span>
+                  </div>
+                  {services.length > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Services total</span>
+                      <span className="font-medium">Rs. {jobServicesTotal(services).toLocaleString()}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <span className="text-zinc-500">Advance paid</span>
+                    <span className="font-medium">Rs. {advance.toLocaleString()}</span>
+                  </div>
+                </div>
+                <div>
+                  <label className="text-xs text-zinc-500 uppercase tracking-wider mb-1 block">Final Cost (Rs.)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    autoFocus
+                    className="nexora-input"
+                    placeholder="Enter the final repair cost"
+                    value={jobCostPrompt.value}
+                    onChange={(e) => setJobCostPrompt((p) => (p ? { ...p, value: e.target.value } : p))}
+                    onKeyDown={(e) => { if (e.key === "Enter") confirmJobCost(); }}
+                  />
+                </div>
+                <div className="flex justify-between text-sm border-t border-zinc-100 pt-3">
+                  <span className="text-zinc-500">Balance to pay</span>
+                  <span className="font-semibold">Rs. {Math.max(0, balance).toLocaleString()}</span>
+                </div>
+                {valid && balance < 0 && (
+                  <p className="text-xs text-amber-600">The advance is Rs. {(-balance).toLocaleString()} more than the final cost — return this to the customer.</p>
+                )}
+                <div className="flex gap-2 pt-1">
+                  <button onClick={confirmJobCost} disabled={!valid} className="nexora-btn nexora-btn-primary text-sm flex-1 disabled:opacity-50">
+                    Add to Bill
+                  </button>
+                  <button onClick={() => setJobCostPrompt(null)} className="nexora-btn text-sm">Cancel</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Service modal — price (pre-filled from the service's default, can be
           changed) plus the service's custom fields */}

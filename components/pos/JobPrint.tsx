@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { getShopSettings } from "@/lib/firestore";
-import { jobServicesTotal } from "@/types";
+import { jobServicesTotal, formatJobEstimate } from "@/types";
 import type { ShopSettings, JobServiceItem, JobDevicePart } from "@/types";
 
 interface JobPrintProps {
@@ -188,7 +188,7 @@ export default function JobPrint({ job }: JobPrintProps) {
         <div style={{ width: "60mm" }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.5mm 0", color: "#555" }}>
             <span>Estimated Cost</span>
-            <span>Rs. {job.estimatedCost?.toLocaleString()}</span>
+            <span>{formatJobEstimate(job)}</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.5mm 0", color: "#555" }}>
             <span>Advance Paid</span>
