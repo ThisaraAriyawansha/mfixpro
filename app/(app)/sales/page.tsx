@@ -1092,30 +1092,49 @@ export default function SalesPage() {
       </div>
 
       {/* Right: Cart */}
-      <div className="lg:flex-none lg:w-96 lg:min-h-0 flex flex-col bg-white lg:overflow-hidden">
+      <div className="lg:flex-none lg:w-96 lg:min-h-0 flex flex-col bg-white lg:overflow-hidden lg:border-l lg:border-zinc-100">
+        {/* Scrollable body: customer, attached job and cart lines scroll
+            together so the item list is never squeezed by the footer */}
+        <div className="lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
         {/* Customer */}
-        <div className="px-4 py-3 border-b border-zinc-100">
-          <button
+        <div className="px-3 py-2 sm:px-4 sm:py-2.5 border-b border-zinc-100">
+          <div
+            role="button"
+            tabIndex={0}
             onClick={() => setShowCustomerPicker(true)}
-            className="w-full flex items-center gap-2 p-2.5 rounded border border-zinc-200 hover:border-black transition-colors text-left"
+            onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setShowCustomerPicker(true); } }}
+            title={selectedCustomer ? "Change customer" : "Select customer"}
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg border border-zinc-200 hover:border-black focus:outline-none focus:border-black transition-colors cursor-pointer"
           >
-            <User size={14} className="text-zinc-400" />
-            <span className={`text-sm flex-1 ${selectedCustomer ? "text-ink font-medium" : "text-zinc-400"}`}>
-              {selectedCustomer ? selectedCustomer.name : "Walk-in customer (tap to select)"}
+            <span className={`shrink-0 h-8 w-8 rounded-full flex items-center justify-center text-xs font-semibold ${selectedCustomer ? "bg-black text-white" : "bg-zinc-100 text-zinc-400"}`}>
+              {selectedCustomer ? (selectedCustomer.name?.trim()?.[0] || "?").toUpperCase() : <User size={14} />}
+            </span>
+            <span className="flex-1 min-w-0 leading-tight">
+              <span className={`block text-sm truncate ${selectedCustomer ? "text-ink font-medium" : "text-zinc-500"}`}>
+                {selectedCustomer ? selectedCustomer.name : "Walk-in customer"}
+              </span>
+              <span className="block text-[11px] text-zinc-400 truncate mt-0.5">
+                {selectedCustomer
+                  ? <>{selectedCustomer.phone || "No phone"}<span className="hidden sm:inline"> · 1 pt / Rs. 100</span></>
+                  : "Tap to select · earn 1% rewards"}
+              </span>
             </span>
             {selectedCustomer && (
-              <button onClick={e => { e.stopPropagation(); setSelectedCustomer(null); setPointsToRedeem(0); }}>
-                <X size={13} className="text-zinc-400" />
-              </button>
+              <>
+                <span className="shrink-0 rounded-full bg-amber-50 border border-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-600 whitespace-nowrap">
+                  {selectedCustomer.loyaltyPoints || 0} pts
+                </span>
+                <button
+                  type="button"
+                  aria-label="Remove customer"
+                  onClick={e => { e.stopPropagation(); setSelectedCustomer(null); setPointsToRedeem(0); }}
+                  className="shrink-0 p-1 -mr-1 rounded hover:bg-zinc-100"
+                >
+                  <X size={13} className="text-zinc-400" />
+                </button>
+              </>
             )}
-          </button>
-          {selectedCustomer ? (
-            <p className="text-xs text-zinc-400 mt-1.5">
-              <span className="text-amber-500 font-medium">{selectedCustomer.loyaltyPoints || 0} pts</span> available · Earns 1 pt per Rs. 100 spent
-            </p>
-          ) : (
-            <p className="text-xs text-zinc-400 mt-1.5">Select a customer to earn <span className="font-medium">1% loyalty reward</span></p>
-          )}
+          </div>
         </div>
 
         {/* Attached job (services being billed alongside any products below) */}
@@ -1152,7 +1171,17 @@ export default function SalesPage() {
         )}
 
         {/* Cart items */}
-        <div className="lg:flex-1 lg:overflow-y-auto">
+        <div>
+          {(cart.length > 0 || serviceLines.length > 0) && (
+            <div className="px-4 pt-3 pb-1 flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                Bill items
+              </span>
+              <span className="text-[11px] font-medium text-zinc-500 bg-zinc-100 rounded-full px-2 py-0.5">
+                {cart.reduce((s, i) => s + i.qty, 0) + serviceLines.length}
+              </span>
+            </div>
+          )}
           {serviceLines.length > 0 && (
             <div className="divide-y divide-zinc-50 border-b border-zinc-100">
               {serviceLines.map(line => (
@@ -1189,7 +1218,7 @@ export default function SalesPage() {
           )}
           {cart.length === 0 ? (
             serviceLines.length === 0 && (
-            <div className="flex flex-col items-center justify-center h-full text-zinc-300 py-6">
+            <div className="flex flex-col items-center justify-center text-zinc-300 py-12">
               <p className="text-sm">{attachedJob ? "No products added" : "Cart is empty"}</p>
               <p className="text-xs mt-1">Tap a product or service to add</p>
             </div>
@@ -1230,7 +1259,7 @@ export default function SalesPage() {
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <div className="flex items-center border border-zinc-200 rounded">
+                    <div className="flex items-center border border-zinc-200 rounded shrink-0">
                       <button
                         onClick={() => item.units ? removeLastUnit(item) : updateQty(item.tempId, item.qty - 1)}
                         className="w-7 h-7 flex items-center justify-center hover:bg-zinc-50 transition-colors"
@@ -1257,10 +1286,10 @@ export default function SalesPage() {
                       max={displayUnitPrice}
                       value={item.discount || ""}
                       onChange={e => updateDiscount(item.tempId, Number(e.target.value))}
-                      className="nexora-input flex-1 py-1.5 text-xs"
-                      placeholder="Discount"
+                      className="nexora-input flex-1 min-w-0 py-1.5 text-xs"
+                      placeholder="Disc. / unit"
                     />
-                    <span className="text-sm font-medium text-ink w-20 text-right">Rs. {displayLineTotal.toLocaleString()}</span>
+                    <span className="text-sm font-semibold text-ink min-w-[5.5rem] text-right whitespace-nowrap">Rs. {displayLineTotal.toLocaleString()}</span>
                   </div>
                   {item.listPrice != null && (
                     <p className="text-[11px] text-blue-600 mt-1">
@@ -1287,9 +1316,11 @@ export default function SalesPage() {
             </div>
           )}
         </div>
+        </div>
 
-        {/* Totals & Checkout */}
-        <div className="border-t border-zinc-100 px-4 py-4 space-y-3">
+        {/* Totals & Checkout — pinned footer; scrolls internally if a split
+            payment makes it tall so it never crowds out the cart */}
+        <div className="shrink-0 border-t border-zinc-200 bg-white px-4 py-3 space-y-2.5 lg:max-h-[60%] lg:overflow-y-auto shadow-[0_-6px_16px_-8px_rgba(0,0,0,0.08)]">
           <div className="flex justify-between text-sm">
             <span className="text-zinc-500">Subtotal</span>
             <span>Rs. {subtotal.toLocaleString()}</span>
@@ -1325,9 +1356,9 @@ export default function SalesPage() {
               />
             </div>
           )}
-          <div className="flex justify-between font-prata text-lg border-t border-zinc-100 pt-2">
-            <span>Total</span>
-            <span>Rs. {totalAmount.toLocaleString()}</span>
+          <div className="flex items-baseline justify-between font-prata border-t border-dashed border-zinc-200 pt-2.5">
+            <span className="text-base">Total</span>
+            <span className="text-xl">Rs. {totalAmount.toLocaleString()}</span>
           </div>
 
           {/* Payment method — tap more than one (except KokoPay, which is
@@ -1422,11 +1453,6 @@ export default function SalesPage() {
             </div>
           )}
 
-          {!shiftLoading && !currentShift && (
-            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-3 py-2 text-center">
-              Open a shift above before checking out.
-            </p>
-          )}
           <button
             onClick={handleCheckout}
             disabled={
@@ -1437,7 +1463,11 @@ export default function SalesPage() {
             }
             className="nexora-btn nexora-btn-primary w-full justify-center py-3 text-base"
           >
-            {processing ? "Processing…" : `Checkout — Rs. ${totalAmount.toLocaleString()}`}
+            {processing
+              ? "Processing…"
+              : !shiftLoading && !currentShift
+                ? "Open a shift to check out"
+                : `Checkout — Rs. ${totalAmount.toLocaleString()}`}
           </button>
         </div>
       </div>
