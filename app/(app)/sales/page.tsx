@@ -1172,11 +1172,11 @@ export default function SalesPage() {
                       Rs. {Math.round(line.price * chargeMultiplier).toLocaleString()}
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      <button onClick={() => editServiceLine(line)} className="text-zinc-300 hover:text-ink transition-colors" title="Edit price / details">
-                        <Edit2 size={12} />
+                      <button onClick={() => editServiceLine(line)} className="text-red-500 hover:text-red-700 transition-colors" title="Edit price / details">
+                        <Edit2 size={14} />
                       </button>
-                      <button onClick={() => removeServiceLine(line.id)} className="text-zinc-300 hover:text-red-500 transition-colors" title="Remove">
-                        <X size={13} />
+                      <button onClick={() => removeServiceLine(line.id)} className="text-red-500 hover:text-red-700 transition-colors" title="Remove">
+                        <X size={15} />
                       </button>
                     </div>
                   </div>
@@ -1220,12 +1220,12 @@ export default function SalesPage() {
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {canEditLine && (
-                        <button onClick={() => openWarrantyModal(item)} className="text-zinc-300 hover:text-ink transition-colors" title="Edit this line for this sale">
-                          <Edit2 size={12} />
+                        <button onClick={() => openWarrantyModal(item)} className="text-red-500 hover:text-red-700 transition-colors" title="Edit this line for this sale">
+                          <Edit2 size={14} />
                         </button>
                       )}
-                      <button onClick={() => removeItem(item.tempId)} className="text-zinc-300 hover:text-red-500 transition-colors" title="Remove">
-                        <X size={13} />
+                      <button onClick={() => removeItem(item.tempId)} className="text-red-500 hover:text-red-700 transition-colors" title="Remove">
+                        <X size={15} />
                       </button>
                     </div>
                   </div>
