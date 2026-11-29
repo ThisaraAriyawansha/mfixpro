@@ -27,6 +27,23 @@ type ServiceModalState = {
   error: string;
 };
 
+// Override a cart line's selling price for this bill only — the product/batch
+// price in the catalog is untouched. The original price is kept in `listPrice`
+// so the line can show it; the key is dropped again once it's back to normal.
+function withUnitPrice(item: CartItem, price: number): CartItem {
+  const { listPrice: prevList, ...rest } = item;
+  const listPrice = prevList ?? item.unitPrice;
+  const unitPrice = Math.max(0, Math.round(price || 0));
+  const discount = Math.min(item.discount, unitPrice);
+  return {
+    ...rest,
+    unitPrice,
+    discount,
+    lineTotal: item.qty * (unitPrice - discount),
+    ...(unitPrice !== listPrice ? { listPrice } : {}),
+  };
+}
+
 export default function SalesPage() {
   const { user, userDisplayName, can } = useAuth();
   const canView = can("sales.view");
@@ -93,7 +110,11 @@ export default function SalesPage() {
   const canEditWarranty = can("sales.editWarranty");
   // Admin/Super Admin always; others only if granted from Settings > Team.
   const canSellBelowMin = can("sales.sellBelowMinPrice");
-  const [warrantyModal, setWarrantyModal] = useState<{ tempId: string; months: string; note: string; error: string } | null>(null);
+  // Per-bill selling price override, and seeing product cost prices in POS.
+  const canEditPrice = can("sales.editPrice");
+  const canViewProductCost = can("sales.viewCost");
+  const canEditLine = canEditWarranty || canEditPrice;
+  const [warrantyModal, setWarrantyModal] = useState<{ tempId: string; months: string; note: string; price: string; error: string } | null>(null);
 
   const [downloadingBill, setDownloadingBill] = useState(false);
   const printRef = useRef<HTMLDivElement>(null);
@@ -588,30 +609,41 @@ export default function SalesPage() {
   const removeItem = (tempId: string) => setCart(cart.filter(i => i.tempId !== tempId));
 
   const openWarrantyModal = (item: CartItem) => {
-    if (!canEditWarranty) return;
+    if (!canEditLine) return;
     setWarrantyModal({
       tempId: item.tempId,
       months: String(item.warrantyMonths ?? 0),
       note: item.warrantyNote ?? "",
+      price: String(item.unitPrice),
       error: "",
     });
   };
 
-  // Only touches this cart line — the product's own warrantyMonths default
-  // is left alone, so the next sale starts from the catalog value again.
+  // Only touches this cart line — the product's own price and warrantyMonths
+  // defaults are left alone, so the next sale starts from the catalog again.
   const saveWarranty = () => {
-    if (!warrantyModal || !canEditWarranty) return;
+    if (!warrantyModal || !canEditLine) return;
     const months = warrantyModal.months === "" ? 0 : Number(warrantyModal.months);
-    if (!Number.isInteger(months) || months < 0 || months > 120) {
+    if (canEditWarranty && (!Number.isInteger(months) || months < 0 || months > 120)) {
       setWarrantyModal({ ...warrantyModal, error: "Enter whole months between 0 and 120." });
+      return;
+    }
+    const price = Math.round(Number(warrantyModal.price));
+    if (canEditPrice && (warrantyModal.price === "" || !(price > 0))) {
+      setWarrantyModal({ ...warrantyModal, error: "Enter a selling price above 0." });
       return;
     }
     const note = warrantyModal.note.trim();
     setCart(prev => prev.map(i => {
       if (i.tempId !== warrantyModal.tempId) return i;
-      const { warrantyNote: _old, ...rest } = i;
-      // Omit the key entirely when blank — Firestore rejects undefined values.
-      return note ? { ...rest, warrantyMonths: months, warrantyNote: note } : { ...rest, warrantyMonths: months };
+      let next: CartItem = i;
+      if (canEditPrice) next = withUnitPrice(next, price);
+      if (canEditWarranty) {
+        const { warrantyNote: _old, ...rest } = next;
+        // Omit the key entirely when blank — Firestore rejects undefined values.
+        next = note ? { ...rest, warrantyMonths: months, warrantyNote: note } : { ...rest, warrantyMonths: months };
+      }
+      return next;
     }));
     setWarrantyModal(null);
   };
@@ -718,13 +750,18 @@ export default function SalesPage() {
       }
       if (!confirm(`Warning: these items are below their minimum selling price:\n\n${lines}\n\nSell anyway?`)) return;
     }
+    const zeroPriced = cart.filter(i => !(i.unitPrice > 0));
+    if (zeroPriced.length > 0) {
+      alert(`Enter a selling price for:\n\n${zeroPriced.map(i => `• ${i.productName}`).join("\n")}`);
+      return;
+    }
     setProcessing(true);
     try {
       // The stored sale (and therefore the printed bill) carries the actual
       // Card/KokoPay-inflated prices on each line — never the base price plus
       // a separate fee — so re-opening this invoice later shows exactly what
       // the customer paid per item.
-      const saleItems = cart.map(i => {
+      const saleItems = cart.map(({ listPrice, ...i }) => {
         if (chargeMultiplier === 1) return i;
         const unitPrice = Math.round(i.unitPrice * chargeMultiplier);
         return { ...i, unitPrice, lineTotal: i.qty * (unitPrice - i.discount) };
@@ -1170,7 +1207,9 @@ export default function SalesPage() {
                       <p className="text-xs text-zinc-400">
                         {item.units
                           ? `Serial: ${item.units.map(u => u.serialNumber).join(", ")}`
-                          : item.batchId ? `Batch · Rs. ${item.costPrice?.toLocaleString()}/unit cost` : "Auto (FIFO)"}
+                          : item.batchId
+                            ? (canViewProductCost ? `Batch · Rs. ${item.costPrice?.toLocaleString()}/unit cost` : "Batch")
+                            : "Auto (FIFO)"}
                       </p>
                       {((item.warrantyMonths ?? 0) > 0 || item.warrantyNote) && (
                         <p className="text-xs text-zinc-500 mt-0.5">
@@ -1180,8 +1219,8 @@ export default function SalesPage() {
                       )}
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {canEditWarranty && (
-                        <button onClick={() => openWarrantyModal(item)} className="text-zinc-300 hover:text-ink transition-colors" title="Edit warranty for this sale">
+                      {canEditLine && (
+                        <button onClick={() => openWarrantyModal(item)} className="text-zinc-300 hover:text-ink transition-colors" title="Edit this line for this sale">
                           <Edit2 size={12} />
                         </button>
                       )}
@@ -1223,6 +1262,12 @@ export default function SalesPage() {
                     />
                     <span className="text-sm font-medium text-ink w-20 text-right">Rs. {displayLineTotal.toLocaleString()}</span>
                   </div>
+                  {item.listPrice != null && (
+                    <p className="text-[11px] text-blue-600 mt-1">
+                      Price changed for this bill: Rs. {item.unitPrice.toLocaleString()}/unit
+                      <span className="text-zinc-400"> (normal Rs. {item.listPrice.toLocaleString()})</span>
+                    </p>
+                  )}
                   {(() => {
                     const below = belowMinItems.find(b => b.tempId === item.tempId);
                     if (!below) return null;
@@ -1430,10 +1475,10 @@ export default function SalesPage() {
                       <div>
                         <p className="text-sm font-medium">Batch {i + 1}</p>
                         <p className="text-xs text-zinc-400">
-                          Cost Rs. {b.costPrice?.toLocaleString()} · Sells Rs. {effectivePrice?.toLocaleString()} · {b.remainingQty} left
+                          {canViewProductCost && <>Cost Rs. {b.costPrice?.toLocaleString()} · </>}Sells Rs. {effectivePrice?.toLocaleString()} · {b.remainingQty} left
                         </p>
                       </div>
-                      {isLoss && <span className="badge badge-danger text-xs shrink-0 ml-2">Selling at a loss</span>}
+                      {isLoss && canViewProductCost && <span className="badge badge-danger text-xs shrink-0 ml-2">Selling at a loss</span>}
                     </button>
                   );
                 })
@@ -1867,26 +1912,59 @@ export default function SalesPage() {
         </div>
       )}
 
-      {/* Per-line warranty edit modal — changes apply to this sale only */}
-      {warrantyModal && (
+      {/* Per-line edit modal (price + warranty) — changes apply to this sale only */}
+      {warrantyModal && (() => {
+        const line = cart.find(i => i.tempId === warrantyModal.tempId);
+        const normalPrice = line ? (line.listPrice ?? line.unitPrice) : 0;
+        return (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
           <div className="bg-white rounded-xl w-full max-w-sm mx-4">
             <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-100">
-              <h2 className="font-prata text-base">Edit Warranty</h2>
+              <h2 className="font-prata text-base">Edit Item</h2>
               <button onClick={() => setWarrantyModal(null)}><X size={16} className="text-zinc-400" /></button>
             </div>
             <div className="p-4 space-y-3">
               <div>
-                <p className="text-sm font-medium text-ink">{cart.find(i => i.tempId === warrantyModal.tempId)?.productName}</p>
-                <p className="text-xs text-zinc-400 mt-0.5">Applies to this sale only — the product's default warranty is not changed.</p>
+                <p className="text-sm font-medium text-ink">{line?.productName}</p>
+                <p className="text-xs text-zinc-400 mt-0.5">Applies to this sale only — the product's saved price and warranty are not changed.</p>
               </div>
+              {canEditPrice && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs text-zinc-500">Unit selling price (this bill)</label>
+                    {Number(warrantyModal.price) !== normalPrice && (
+                      <button
+                        type="button"
+                        onClick={() => setWarrantyModal({ ...warrantyModal, price: String(normalPrice), error: "" })}
+                        className="text-[11px] text-zinc-400 hover:text-ink underline"
+                      >
+                        Reset (Rs. {normalPrice.toLocaleString()})
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="number"
+                    min={0}
+                    autoFocus
+                    className="nexora-input"
+                    placeholder={String(normalPrice)}
+                    value={warrantyModal.price}
+                    onChange={e => setWarrantyModal({ ...warrantyModal, price: e.target.value, error: "" })}
+                  />
+                  <p className="text-[11px] text-zinc-400 mt-1">
+                    Normal price Rs. {normalPrice.toLocaleString()}
+                    {canViewProductCost && line?.costPrice ? <> · Cost Rs. {line.costPrice.toLocaleString()}</> : null}
+                  </p>
+                </div>
+              )}
+              {canEditWarranty && (<>
               <div>
                 <label className="text-xs text-zinc-500 mb-1 block">Warranty period (months)</label>
                 <input
                   type="number"
                   min={0}
                   step={1}
-                  autoFocus
+                  autoFocus={!canEditPrice}
                   className="nexora-input"
                   placeholder="0 = no warranty"
                   value={warrantyModal.months}
@@ -1905,6 +1983,7 @@ export default function SalesPage() {
                 />
                 <p className="text-[11px] text-zinc-400 mt-1">Printed on the bill under this item and saved with the warranty record.</p>
               </div>
+              </>)}
               {warrantyModal.error && <p className="text-xs text-red-500">{warrantyModal.error}</p>}
               <button onClick={saveWarranty} className="nexora-btn nexora-btn-primary w-full justify-center">
                 Apply
@@ -1912,7 +1991,8 @@ export default function SalesPage() {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Close shift modal */}
       {showCloseShift && currentShift && (

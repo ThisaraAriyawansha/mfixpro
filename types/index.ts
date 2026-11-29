@@ -632,6 +632,9 @@ export interface CustomerReturnItem {
 
 export interface CartItem extends SaleItem {
   tempId: string;
+  /** Catalog price when the line was added — set once the cashier overrides
+   *  `unitPrice` for this bill only, so the POS can show/reset it. Not saved. */
+  listPrice?: number;
 }
 
 export type JobServiceChargeType = "paid" | "free";

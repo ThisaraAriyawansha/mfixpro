@@ -15,6 +15,8 @@ export type PermissionKey =
   | "sales.view"
   | "sales.editWarranty"
   | "sales.sellBelowMinPrice"
+  | "sales.editPrice"
+  | "sales.viewCost"
   | "grn.create"
   | "grn.edit"
   | "grn.view"
@@ -113,6 +115,13 @@ export const PERMISSION_CATALOG: PermissionDef[] = [
   // minSellingPrice (after a warning). Without it the POS blocks the sale.
   // Defaults false for non-Admin roles; Admin/Super Admin always have it.
   { key: "sales.sellBelowMinPrice", label: "Sell below product minimum price", module: "POS / Sales", ruleEnforced: false },
+  // UI-only: change a product line's unit selling price for one bill (from
+  // the cart line's edit popup). The catalog price is never changed.
+  // Defaults false for non-Admin roles; Admin/Super Admin always have it.
+  { key: "sales.editPrice", label: "Change product selling price on a bill", module: "POS / Sales", ruleEnforced: false },
+  // UI-only: shows product batch/unit cost prices in the POS cart and batch
+  // picker. Defaults false for non-Admin roles.
+  { key: "sales.viewCost", label: "View product cost price in POS", module: "POS / Sales", ruleEnforced: false },
 
   { key: "grn.view", label: "View GRN", module: "GRN", ruleEnforced: true },
   { key: "grn.create", label: "Create GRN", module: "GRN", ruleEnforced: true },
