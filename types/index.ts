@@ -194,7 +194,11 @@ export interface SaleItem {
 
 export type SaleStatus = "cancelled";
 
-export type SalePaymentMethod = "cash" | "card" | "transfer" | "kokopay";
+// "credit" marks a sale the customer takes now and pays for later. It never
+// moves money by itself, so it's left out of SALE_PAYMENT_METHODS (the
+// methods money can actually be taken / refunded with) — the cash/card/
+// transfer actually received against a credit bill is in `creditPayments`.
+export type SalePaymentMethod = "cash" | "card" | "transfer" | "kokopay" | "credit";
 
 export const SALE_PAYMENT_METHODS: { value: SalePaymentMethod; label: string }[] = [
   { value: "cash", label: "Cash" },
@@ -203,9 +207,44 @@ export const SALE_PAYMENT_METHODS: { value: SalePaymentMethod; label: string }[]
   { value: "kokopay", label: "KokoPay" },
 ];
 
-export const SALE_PAYMENT_METHOD_LABEL: Record<string, string> = Object.fromEntries(
-  SALE_PAYMENT_METHODS.map((m) => [m.value, m.label])
-);
+// Methods a credit bill can be paid off with (advance or later settlement).
+export const CREDIT_SETTLE_METHODS: { value: SalePaymentMethod; label: string }[] = [
+  { value: "cash", label: "Cash" },
+  { value: "card", label: "Card" },
+  { value: "transfer", label: "Transfer" },
+];
+
+export const SALE_PAYMENT_METHOD_LABEL: Record<string, string> = {
+  ...Object.fromEntries(SALE_PAYMENT_METHODS.map((m) => [m.value, m.label])),
+  credit: "Credit",
+};
+
+// One payment received against a credit bill — the advance at the POS, or a
+// later settlement from the Bills page.
+export interface CreditPayment {
+  amount: number;
+  method: SalePaymentMethod;
+  paidAt: any;
+  receivedById: string;
+  receivedByName: string;
+  shiftId?: string | null;
+  shiftNo?: string;
+  note?: string;
+}
+
+// Credit bills: what's still owed, and whether the due date has passed.
+export function creditBalance(sale: Pick<Sale, "isCredit" | "balanceDue" | "totalAmount" | "amountPaid">) {
+  if (!sale.isCredit) return 0;
+  return sale.balanceDue ?? Math.max(0, (sale.totalAmount || 0) - (sale.amountPaid || 0));
+}
+
+export function isCreditOverdue(sale: Pick<Sale, "isCredit" | "balanceDue" | "totalAmount" | "amountPaid" | "creditDueDate" | "status">) {
+  if (!sale.isCredit || sale.status === "cancelled" || creditBalance(sale) <= 0 || !sale.creditDueDate) return false;
+  const due: Date = sale.creditDueDate.toDate ? sale.creditDueDate.toDate() : new Date(sale.creditDueDate);
+  const endOfDue = new Date(due);
+  endOfDue.setHours(23, 59, 59, 999);
+  return endOfDue.getTime() < Date.now();
+}
 
 // One leg of a split payment — e.g. { method: "cash", amount: 1000 }. KokoPay
 // can never appear alongside another method (enforced at checkout), so a
@@ -263,6 +302,15 @@ export interface Sale {
   cardChargePercent?: number;
   cardChargeAmount?: number;
   paymentStatus: "paid" | "partial" | "pending";
+  // Credit sale (paymentMethod "credit"): goods handed over now, paid later.
+  // amountPaid + balanceDue always sum to totalAmount; paymentStatus moves
+  // pending → partial → paid as creditPayments come in.
+  isCredit?: boolean;
+  creditDueDate?: any;
+  amountPaid?: number;
+  balanceDue?: number;
+  creditPayments?: CreditPayment[];
+  settledAt?: any;
   amountTendered?: number;
   changeAmount?: number;
   pointsRedeemed?: number;

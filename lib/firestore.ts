@@ -10,7 +10,7 @@ import { initializeApp, deleteApp } from "firebase/app";
 import { getAuth, createUserWithEmailAndPassword, signOut } from "firebase/auth";
 import { db } from "./firebase";
 import { firebaseConfig } from "./firebase";
-import type { Service, ShopSettings, UserProfile,JobStatus, JobServiceItem, JobDevicePart,StockLocation, InventoryLocation, ReturnCondition, SupplierRefundMode, StockMovementReason, SupplierPaymentMethod, SupplierPaymentStatus, ShiftStatus, ShiftReviewStatus, ExpenseCategory, SalePaymentMethod, SalePaymentSplit, SalaryType, SalarySetup, SalaryPayment, SalaryCommissionItem } from "@/types";
+import type { Service, ShopSettings, UserProfile,JobStatus, JobServiceItem, JobDevicePart,StockLocation, InventoryLocation, ReturnCondition, SupplierRefundMode, StockMovementReason, SupplierPaymentMethod, SupplierPaymentStatus, ShiftStatus, ShiftReviewStatus, ExpenseCategory, SalePaymentMethod, SalePaymentSplit, CreditPayment, SalaryType, SalarySetup, SalaryPayment, SalaryCommissionItem } from "@/types";
 import { salePaymentSplits } from "@/types";
 import { diffFields, writeAuditLog } from "./audit";
 import { dateInputValue } from "./dates";
@@ -641,6 +641,11 @@ export interface SaleData {
   cardChargePercent?: number;
   cardChargeAmount?: number;
   paymentStatus: "paid" | "partial" | "pending";
+  isCredit?: boolean;
+  creditDueDate?: Date;
+  amountPaid?: number;
+  balanceDue?: number;
+  creditPayments?: CreditPayment[];
   amountTendered?: number;
   changeAmount?: number;
   note?: string;
@@ -648,14 +653,23 @@ export interface SaleData {
   shiftNo?: string;
 }
 
-const SHIFT_TOTALS_FIELD: Record<SalePaymentMethod, string> = {
+// "credit" has no shift column — it isn't money in the drawer. Money taken
+// against a credit bill is credited under the method it was actually paid with.
+const SHIFT_TOTALS_FIELD: Record<Exclude<SalePaymentMethod, "credit">, string> = {
   cash: "cashSalesTotal",
   card: "cardSalesTotal",
   transfer: "transferSalesTotal",
   kokopay: "kokoPaySalesTotal",
 };
 function shiftTotalsField(method: SalePaymentMethod) {
-  return SHIFT_TOTALS_FIELD[method];
+  return method === "credit" ? null : SHIFT_TOTALS_FIELD[method];
+}
+
+// The money a sale actually brought into the shift at checkout: the normal
+// payment split, or for a credit sale only the advance paid at the counter.
+function saleCheckoutMoney(sale: Pick<SaleData, "isCredit" | "creditPayments" | "payments" | "paymentMethod" | "totalAmount">): SalePaymentSplit[] {
+  if (sale.isCredit) return (sale.creditPayments || []).map((p) => ({ method: p.method, amount: p.amount }));
+  return salePaymentSplits(sale);
 }
 
 // Discovers which batches a product could draw from, oldest first, scoped to
@@ -829,6 +843,24 @@ export async function createSale(data: SaleData) {
   // run inside a transaction) and never hand out anything below it.
   const minInvoiceSeq = await findFreeInvoiceSeq();
 
+  if (data.isCredit) {
+    const paid = (data.creditPayments || []).reduce((s, p) => s + (p.amount || 0), 0);
+    if (!data.creditDueDate) throw new Error("A credit sale needs a due date.");
+    if (paid < 0 || paid >= data.totalAmount) throw new Error("Advance must be less than the bill total for a credit sale.");
+    data = {
+      ...data,
+      paymentMethod: "credit",
+      payments: undefined,
+      amountPaid: paid,
+      balanceDue: data.totalAmount - paid,
+      paymentStatus: paid > 0 ? "partial" : "pending",
+      // Firestore rejects undefined inside array elements.
+      creditPayments: (data.creditPayments || []).map(
+        (p) => Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined)) as CreditPayment
+      ),
+    };
+  }
+
   return runTransaction(db, async (tx) => {
     // ---- Reads (a transaction's reads must all happen before its writes) ----
     const counterRef = doc(db, "counters", "invoice");
@@ -917,8 +949,9 @@ export async function createSale(data: SaleData) {
 
     if (shiftRef) {
       const shiftUpdates: Record<string, any> = { salesCount: increment(1) };
-      for (const split of salePaymentSplits(data)) {
-        shiftUpdates[shiftTotalsField(split.method)] = increment(split.amount);
+      for (const split of saleCheckoutMoney(data)) {
+        const field = shiftTotalsField(split.method);
+        if (field && split.amount) shiftUpdates[field] = increment(split.amount);
       }
       tx.update(shiftRef, shiftUpdates);
     }
@@ -1318,9 +1351,24 @@ export async function cancelSale(saleId: string, cancelledBy: { uid: string; nam
 
   const shiftRef = sale.shiftId ? doc(db, "shifts", sale.shiftId) : null;
 
+  // A credit bill's money can have come in across several shifts (advance at
+  // the POS, settlements later) — each one is taken back out of its own shift.
+  const creditShiftMoney = new Map<string, SalePaymentSplit[]>();
+  if (sale.isCredit) {
+    for (const p of sale.creditPayments || []) {
+      if (!p.shiftId) continue;
+      const list = creditShiftMoney.get(p.shiftId) || [];
+      list.push({ method: p.method, amount: p.amount });
+      creditShiftMoney.set(p.shiftId, list);
+    }
+  }
+
   return runTransaction(db, async (tx) => {
     // Read before any write — a transaction's reads must all happen first.
     const shiftSnap = shiftRef ? await tx.get(shiftRef) : null;
+    const creditShiftSnaps = await Promise.all(
+      Array.from(creditShiftMoney.keys()).map(async (id) => ({ id, snap: await tx.get(doc(db, "shifts", id)) }))
+    );
 
     tx.update(saleRef, {
       status: "cancelled",
@@ -1335,12 +1383,34 @@ export async function cancelSale(saleId: string, cancelledBy: { uid: string; nam
     // expectedCash at close time) inflated by a sale that no longer counts.
     // Only applies if the shift is still open — once closed, expectedCash/
     // variance are already computed and frozen, so there's nothing to correct.
+    const shiftUpdatesById = new Map<string, Record<string, any>>();
+    const addShiftDelta = (id: string, field: string, amount: number) => {
+      const u = shiftUpdatesById.get(id) || {};
+      u[field] = increment(amount);
+      shiftUpdatesById.set(id, u);
+    };
     if (shiftSnap && shiftSnap.exists() && shiftSnap.data().status === "open") {
-      const shiftUpdates: Record<string, any> = { salesCount: increment(-1) };
-      for (const split of salePaymentSplits(sale)) {
-        shiftUpdates[shiftTotalsField(split.method)] = increment(-split.amount);
+      addShiftDelta(shiftRef!.id, "salesCount", -1);
+      if (!sale.isCredit) {
+        for (const split of salePaymentSplits(sale)) {
+          const field = shiftTotalsField(split.method);
+          if (field) addShiftDelta(shiftRef!.id, field, -split.amount);
+        }
       }
-      tx.update(shiftRef!, shiftUpdates);
+    }
+    for (const { id, snap } of creditShiftSnaps) {
+      if (!snap.exists() || snap.data().status !== "open") continue;
+      const totals = new Map<string, number>();
+      for (const split of creditShiftMoney.get(id) || []) {
+        const field = shiftTotalsField(split.method);
+        if (field) totals.set(field, (totals.get(field) || 0) + split.amount);
+      }
+      const u = shiftUpdatesById.get(id) || {};
+      for (const [field, amount] of Array.from(totals.entries())) u[field] = increment(-amount);
+      shiftUpdatesById.set(id, u);
+    }
+    for (const [id, u] of Array.from(shiftUpdatesById.entries())) {
+      if (Object.keys(u).length > 0) tx.update(doc(db, "shifts", id), u);
     }
 
     // Mirror createSale's lifetime-totals bump so a cancelled sale stops counting.
@@ -1434,6 +1504,11 @@ export async function adminUpdateSale(
     if (!snap.exists()) throw new Error("Bill not found");
     const before = snap.data() as any;
     if (before.status === "cancelled") throw new Error("Cannot edit a cancelled bill");
+    // Credit is a status, not a label: switching a bill in or out of credit
+    // would leave its balance / shift money wrong, so it's never edited here.
+    if (patch.paymentMethod && (before.isCredit || patch.paymentMethod === "credit")) {
+      if (patch.paymentMethod !== before.paymentMethod) throw new Error("A credit bill's payment method can't be changed — record a payment instead.");
+    }
 
     const changes = diffFields(before, patch, SALE_EDITABLE_FIELDS);
     if (changes.length > 0) tx.update(ref, { ...patch, updatedAt: serverTimestamp() });
@@ -1456,6 +1531,87 @@ export async function adminUpdateSale(
       performedBy,
     });
   });
+}
+
+// Takes a payment against a credit bill (part or full). The money goes into
+// the receiver's open shift under the method it was paid with, so the
+// drawer count at close stays right; the bill flips to "paid" once the
+// balance reaches zero.
+export async function recordCreditPayment(
+  saleId: string,
+  payment: { amount: number; method: SalePaymentMethod; note?: string },
+  receivedBy: { uid: string; name: string },
+  shift: { id: string; shiftNo: string } | null
+) {
+  const amount = Math.round(Number(payment.amount) * 100) / 100;
+  if (!(amount > 0)) throw new Error("Enter an amount greater than zero.");
+  if (!shiftTotalsField(payment.method)) throw new Error("Pick how the customer paid.");
+
+  return runTransaction(db, async (tx) => {
+    const ref = doc(db, "sales", saleId);
+    const snap = await tx.get(ref);
+    if (!snap.exists()) throw new Error("Bill not found");
+    const sale = snap.data() as any;
+    if (sale.status === "cancelled") throw new Error("This bill has been reversed.");
+    if (!sale.isCredit) throw new Error("This is not a credit bill.");
+
+    const shiftRef = shift ? doc(db, "shifts", shift.id) : null;
+    const shiftSnap = shiftRef ? await tx.get(shiftRef) : null;
+    if (shiftRef && (!shiftSnap!.exists() || shiftSnap!.data().status !== "open" || shiftSnap!.data().cashierId !== receivedBy.uid)) {
+      throw new Error("Your shift is not open — reopen a shift before taking payment.");
+    }
+
+    const paidBefore = sale.amountPaid || 0;
+    const balanceBefore = sale.balanceDue ?? Math.max(0, (sale.totalAmount || 0) - paidBefore);
+    if (balanceBefore <= 0) throw new Error("This bill is already fully paid.");
+    if (amount > balanceBefore) throw new Error(`Amount is more than the balance due (Rs. ${balanceBefore.toLocaleString()}).`);
+
+    const balanceAfter = Math.round((balanceBefore - amount) * 100) / 100;
+    const entry: CreditPayment = {
+      amount,
+      method: payment.method,
+      paidAt: Timestamp.now(),
+      receivedById: receivedBy.uid,
+      receivedByName: receivedBy.name,
+      shiftId: shift?.id ?? null,
+      ...(shift?.shiftNo ? { shiftNo: shift.shiftNo } : {}),
+      ...(payment.note?.trim() ? { note: payment.note.trim() } : {}),
+    };
+
+    tx.update(ref, {
+      amountPaid: paidBefore + amount,
+      balanceDue: balanceAfter,
+      paymentStatus: balanceAfter <= 0 ? "paid" : "partial",
+      creditPayments: [...(sale.creditPayments || []), entry],
+      ...(balanceAfter <= 0 ? { settledAt: serverTimestamp() } : {}),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (shiftRef) {
+      tx.update(shiftRef, { [shiftTotalsField(payment.method)!]: increment(amount) });
+    }
+
+    writeAuditLog(tx, {
+      collectionName: "sales",
+      docId: saleId,
+      label: sale.invoiceNo,
+      changes: [
+        { field: "creditPayment", before: null, after: `Rs. ${amount.toLocaleString()} (${payment.method})` },
+        { field: "balanceDue", before: balanceBefore, after: balanceAfter },
+      ],
+      performedBy: receivedBy,
+    });
+
+    return { balanceDue: balanceAfter };
+  });
+}
+
+// Every credit bill still owed money (normally a short list).
+export async function getOpenCreditSales() {
+  const snap = await getDocs(query(collection(db, "sales"), where("isCredit", "==", true)));
+  return snap.docs
+    .map((d) => ({ id: d.id, ...d.data() }) as any)
+    .filter((s) => s.status !== "cancelled" && (s.balanceDue ?? 0) > 0);
 }
 
 // ─── QUOTATIONS ───────────────────────────────────────────────────────────────
@@ -3434,8 +3590,9 @@ export async function settleCustomerReturn(returnId: string, s: CustomerReturnSe
       // Money leaves the settling cashier's drawer / takings.
       if (shiftSnap?.exists()) {
         const sh = shiftSnap.data() as { status: string; cashierId: string };
-        if (sh.status === "open" && sh.cashierId === s.performedBy.uid) {
-          tx.update(shiftRef!, { [shiftTotalsField(method)]: increment(-amount) });
+        const field = shiftTotalsField(method);
+        if (field && sh.status === "open" && sh.cashierId === s.performedBy.uid) {
+          tx.update(shiftRef!, { [field]: increment(-amount) });
         }
       }
 

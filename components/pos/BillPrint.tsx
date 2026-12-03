@@ -162,6 +162,27 @@ export default function BillPrint({ sale }: BillPrintProps) {
             <span>Total</span>
             <span>Rs. {sale.totalAmount?.toLocaleString()}</span>
           </div>
+          {sale.isCredit && (() => {
+            const due = sale.creditDueDate?.toDate ? sale.creditDueDate.toDate() : sale.creditDueDate ? new Date(sale.creditDueDate) : null;
+            const balance = sale.balanceDue ?? Math.max(0, (sale.totalAmount || 0) - (sale.amountPaid || 0));
+            return (
+              <>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.5mm 0", color: "#555", marginTop: "2mm" }}>
+                  <span>Paid</span>
+                  <span>Rs. {(sale.amountPaid || 0).toLocaleString()}</span>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10pt", padding: "1.5mm 0", fontWeight: "700", color: balance > 0 ? "#b45309" : "#15803d" }}>
+                  <span>{balance > 0 ? "Balance Due" : "Fully Settled"}</span>
+                  <span>Rs. {balance.toLocaleString()}</span>
+                </div>
+                {balance > 0 && due && (
+                  <div style={{ fontSize: "8.5pt", color: "#b45309", textAlign: "right" }}>
+                    Credit — due by {due.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}
+                  </div>
+                )}
+              </>
+            );
+          })()}
           {!sale.payments?.length && sale.paymentMethod === "cash" && sale.amountTendered > 0 && (
             <>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.5mm 0", color: "#555", marginTop: "2mm" }}>

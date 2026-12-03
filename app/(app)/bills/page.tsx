@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState, useRef } from "react";
-import { getSale, getSales, getSalesStats, cancelSale, adminUpdateSale, adminRenumberSale, parseInvoiceNo } from "@/lib/firestore";
-import { Search, Printer, Eye, X, Ban, Download, Mail, Pencil } from "lucide-react";
+import { getSale, getSales, getSalesStats, cancelSale, adminUpdateSale, adminRenumberSale, parseInvoiceNo, recordCreditPayment, getOpenCreditSales, getCurrentOpenShift } from "@/lib/firestore";
+import { Search, Printer, Eye, X, Ban, Download, Mail, Pencil, Clock, AlertTriangle } from "lucide-react";
 import BillPrint from "@/components/pos/BillPrint";
 import { useReactToPrint } from "react-to-print";
 import Pagination from "@/components/ui/Pagination";
@@ -10,7 +10,15 @@ import { useAuth } from "@/hooks/useAuth";
 import { downloadElementAsPdf, getElementPdfBase64 } from "@/lib/pdf";
 import AccessRestricted from "@/components/ui/AccessRestricted";
 import type { Sale, SalePaymentMethod } from "@/types";
-import { SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL } from "@/types";
+import { SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, creditBalance, isCreditOverdue } from "@/types";
+
+type CreditFilter = "all" | "credit" | "outstanding" | "overdue";
+
+function formatDay(ts: any) {
+  if (!ts) return "—";
+  const d = ts.toDate ? ts.toDate() : new Date(ts);
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+}
 
 const PAGE_SIZE = 10;
 
@@ -79,6 +87,16 @@ export default function BillsPage() {
   const [billInvoiceNo, setBillInvoiceNo] = useState("");
   const [billEditError, setBillEditError] = useState("");
 
+  // Credit sales: every unpaid credit bill (any date), the list filter, and
+  // the "record payment" form in the bill modal.
+  const [openCredit, setOpenCredit] = useState<Sale[]>([]);
+  const [creditFilter, setCreditFilter] = useState<CreditFilter>("all");
+  const [payForm, setPayForm] = useState<{ amount: string; method: SalePaymentMethod; note: string } | null>(null);
+  const [savingPayment, setSavingPayment] = useState(false);
+  const [payError, setPayError] = useState("");
+  const [myShift, setMyShift] = useState<{ id: string; shiftNo: string } | null>(null);
+  const canTakePayment = can("sales.view") || can("bills.edit");
+
   const handleDownloadBill = async () => {
     if (!printRef.current || downloadingBill) return;
     setDownloadingBill(true);
@@ -132,13 +150,24 @@ export default function BillsPage() {
     loadSales();
   }, [fromDate, toDate]);
 
+  const loadOpenCredit = () =>
+    getOpenCreditSales().then((s) => setOpenCredit(s as Sale[])).catch((err) => console.error("Failed to load credit bills:", err));
+
   useEffect(() => {
     getSalesStats().then((s) => setTotalInvoices(s.totalSalesCount));
+    loadOpenCredit();
   }, []);
 
   useEffect(() => {
+    if (!user) return;
+    getCurrentOpenShift(user.uid)
+      .then((sh: any) => setMyShift(sh ? { id: sh.id, shiftNo: sh.shiftNo } : null))
+      .catch(() => setMyShift(null));
+  }, [user]);
+
+  useEffect(() => {
     setPage(1);
-  }, [search, fromDate, toDate]);
+  }, [search, fromDate, toDate, creditFilter]);
 
   const openSale = async (id: string) => {
     const full = await getSale(id);
@@ -148,6 +177,36 @@ export default function BillsPage() {
     setCancelError("");
     setBillEmailNotice("");
     setEditingBill(false);
+    setPayForm(null);
+    setPayError("");
+  };
+
+  const openPayForm = () => {
+    if (!viewSale) return;
+    setPayForm({ amount: String(creditBalance(viewSale)), method: "cash", note: "" });
+    setPayError("");
+  };
+
+  const handleRecordPayment = async () => {
+    if (!viewSale || !payForm || savingPayment) return;
+    setSavingPayment(true);
+    setPayError("");
+    try {
+      await recordCreditPayment(
+        viewSale.id,
+        { amount: Number(payForm.amount), method: payForm.method, note: payForm.note },
+        { uid: user!.uid, name: userDisplayName || user?.email || "Staff" },
+        myShift
+      );
+      await Promise.all([loadSales(), loadOpenCredit()]);
+      const refreshed = await getSale(viewSale.id);
+      setViewSale(refreshed as Sale | null);
+      setPayForm(null);
+    } catch (err: any) {
+      setPayError(err?.message || "Failed to record payment");
+    } finally {
+      setSavingPayment(false);
+    }
   };
 
   const closeSale = () => {
@@ -207,7 +266,7 @@ export default function BillsPage() {
         { uid: user!.uid, name: userDisplayName || user?.email || "Admin" },
         cancelReason.trim()
       );
-      await loadSales();
+      await Promise.all([loadSales(), loadOpenCredit()]);
       const refreshed = await getSale(viewSale.id);
       setViewSale(refreshed as Sale | null);
       setConfirmingCancel(false);
@@ -220,12 +279,29 @@ export default function BillsPage() {
   };
 
   // Date range is already applied server-side in loadSales(), so this only
-  // needs to filter the (bounded) loaded set by the search text.
-  const filtered = sales.filter(
-    (s) =>
-      s.invoiceNo?.toLowerCase().includes(search.toLowerCase()) ||
-      s.customerName?.toLowerCase().includes(search.toLowerCase())
-  );
+  // needs to filter the (bounded) loaded set by the search text. The
+  // "outstanding"/"overdue" credit filters ignore the date range — an old
+  // unpaid credit bill must never drop out of sight just because it's old.
+  const source = creditFilter === "outstanding" || creditFilter === "overdue" ? openCredit : sales;
+  const filtered = source
+    .filter((s) =>
+      creditFilter === "credit" ? s.isCredit
+        : creditFilter === "overdue" ? isCreditOverdue(s)
+        : true
+    )
+    .filter(
+      (s) =>
+        s.invoiceNo?.toLowerCase().includes(search.toLowerCase()) ||
+        s.customerName?.toLowerCase().includes(search.toLowerCase())
+    )
+    .sort((a, b) => {
+      if (creditFilter !== "outstanding" && creditFilter !== "overdue") return 0;
+      const da = a.creditDueDate?.toDate ? a.creditDueDate.toDate().getTime() : 0;
+      const db = b.creditDueDate?.toDate ? b.creditDueDate.toDate().getTime() : 0;
+      return da - db;
+    });
+  const outstandingTotal = openCredit.reduce((sum, s) => sum + creditBalance(s), 0);
+  const overdueBills = openCredit.filter((s) => isCreditOverdue(s));
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const paginated = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
@@ -252,6 +328,52 @@ export default function BillsPage() {
           <p className="text-xs text-zinc-400 uppercase tracking-wider">Total · {filtered.length} invoices</p>
           <p className="font-poppins font-semibold text-xl text-ink">Rs. {filteredTotal.toLocaleString()}</p>
         </div>
+      </div>
+
+      {openCredit.length > 0 && (
+        <button
+          onClick={() => setCreditFilter(overdueBills.length > 0 ? "overdue" : "outstanding")}
+          className={`w-full mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-left transition-colors ${
+            overdueBills.length > 0 ? "border-red-200 bg-red-50 hover:bg-red-100" : "border-amber-200 bg-amber-50 hover:bg-amber-100"
+          }`}
+        >
+          <div className="flex items-center gap-3">
+            {overdueBills.length > 0 ? <AlertTriangle size={18} className="text-red-600" /> : <Clock size={18} className="text-amber-600" />}
+            <div>
+              <p className={`text-sm font-medium ${overdueBills.length > 0 ? "text-red-800" : "text-amber-800"}`}>
+                Outstanding credit — {openCredit.length} bill{openCredit.length > 1 ? "s" : ""} unpaid
+                {overdueBills.length > 0 && <span className="text-red-600"> · {overdueBills.length} overdue</span>}
+              </p>
+              <p className="text-xs text-zinc-500">Tap to see who owes and when it's due</p>
+            </div>
+          </div>
+          <p className={`font-poppins font-semibold text-lg ${overdueBills.length > 0 ? "text-red-700" : "text-amber-700"}`}>
+            Rs. {outstandingTotal.toLocaleString()}
+          </p>
+        </button>
+      )}
+
+      <div className="flex flex-wrap gap-2 mb-3">
+        {([
+          ["all", "All bills"],
+          ["credit", "Credit sales"],
+          ["outstanding", `Unpaid credit${openCredit.length ? ` (${openCredit.length})` : ""}`],
+          ["overdue", `Overdue${overdueBills.length ? ` (${overdueBills.length})` : ""}`],
+        ] as [CreditFilter, string][]).map(([key, label]) => (
+          <button
+            key={key}
+            onClick={() => setCreditFilter(key)}
+            className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
+              creditFilter === key
+                ? key === "overdue" ? "bg-red-600 text-white border-red-600"
+                  : key === "all" ? "bg-black text-white border-black"
+                  : "bg-amber-500 text-white border-amber-500"
+                : "border-zinc-200 text-zinc-600 hover:border-zinc-400"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       <div className="flex flex-wrap items-center gap-2 mb-6">
@@ -310,8 +432,18 @@ export default function BillsPage() {
             ) : filtered.length === 0 ? (
               <tr><td colSpan={7} className="text-center py-10 text-zinc-400">No bills found</td></tr>
             ) : (
-              paginated.map((sale) => (
-                <tr key={sale.id} className={`hover:bg-zinc-50 transition-colors ${sale.status === "cancelled" ? "opacity-50" : ""}`}>
+              paginated.map((sale) => {
+                const overdue = isCreditOverdue(sale);
+                const owing = sale.status !== "cancelled" && creditBalance(sale) > 0;
+                const rowTone = sale.status === "cancelled"
+                  ? "opacity-50 hover:bg-zinc-50"
+                  : overdue
+                    ? "bg-red-50 hover:bg-red-100 shadow-[inset_3px_0_0_#dc2626]"
+                    : owing
+                      ? "bg-amber-50 hover:bg-amber-100 shadow-[inset_3px_0_0_#f59e0b]"
+                      : "hover:bg-zinc-50";
+                return (
+                <tr key={sale.id} className={`transition-colors ${rowTone}`}>
                   <td className="px-4 py-3 font-medium text-ink">{sale.invoiceNo}</td>
                   <td className="px-4 py-3 text-zinc-600">{sale.customerName || "Walk-in"}</td>
                   <td className="px-4 py-3 text-zinc-500 text-xs">{formatDate(sale.createdAt)}</td>
@@ -322,14 +454,34 @@ export default function BillsPage() {
                           <span key={i} className="badge badge-default">{SALE_PAYMENT_METHOD_LABEL[p.method] || p.method}</span>
                         ))}
                       </div>
+                    ) : sale.isCredit ? (
+                      <div>
+                        <span className="badge bg-amber-100 text-amber-800 inline-flex items-center gap-1"><Clock size={10} /> Credit</span>
+                        {owing && (
+                          <p className={`text-[11px] mt-1 ${overdue ? "text-red-600 font-medium" : "text-amber-700"}`}>
+                            {overdue ? "Overdue since" : "Due"} {formatDay(sale.creditDueDate)}
+                          </p>
+                        )}
+                      </div>
                     ) : (
                       <span className="badge badge-default">{SALE_PAYMENT_METHOD_LABEL[sale.paymentMethod] || sale.paymentMethod}</span>
                     )}
                   </td>
-                  <td className="px-4 py-3 font-medium text-ink">Rs. {sale.totalAmount?.toLocaleString()}</td>
+                  <td className="px-4 py-3 font-medium text-ink">
+                    Rs. {sale.totalAmount?.toLocaleString()}
+                    {owing && (
+                      <p className={`text-[11px] font-semibold ${overdue ? "text-red-600" : "text-amber-700"}`}>
+                        Rs. {creditBalance(sale).toLocaleString()} due
+                      </p>
+                    )}
+                  </td>
                   <td className="px-4 py-3">
                     {sale.status === "cancelled" ? (
                       <span className="badge badge-danger">Cancelled</span>
+                    ) : overdue ? (
+                      <span className="badge badge-danger">overdue</span>
+                    ) : sale.isCredit && sale.paymentStatus !== "paid" ? (
+                      <span className="badge bg-amber-100 text-amber-800">{sale.paymentStatus === "partial" ? "part paid" : "unpaid"}</span>
                     ) : (
                       <span className={`badge ${sale.paymentStatus === "paid" ? "badge-success" : sale.paymentStatus === "partial" ? "badge-warning" : "badge-danger"}`}>
                         {sale.paymentStatus}
@@ -342,7 +494,8 @@ export default function BillsPage() {
                     </button>
                   </td>
                 </tr>
-              ))
+                );
+              })
             )}
           </tbody>
         </table>
@@ -408,7 +561,11 @@ export default function BillsPage() {
                   <input className="nexora-input text-sm" placeholder="Customer name" value={billEditForm.customerName} onChange={(e) => setBillEditForm({ ...billEditForm, customerName: e.target.value })} />
                   <input className="nexora-input text-sm" placeholder="Customer phone" value={billEditForm.customerPhone} onChange={(e) => setBillEditForm({ ...billEditForm, customerPhone: e.target.value })} />
                   <input className="nexora-input text-sm" placeholder="Customer email" value={billEditForm.customerEmail} onChange={(e) => setBillEditForm({ ...billEditForm, customerEmail: e.target.value })} />
-                  {(viewSale as any)?.payments?.length > 0 ? (
+                  {viewSale?.isCredit ? (
+                    <div className="nexora-input text-sm bg-zinc-100 text-zinc-500 flex items-center">
+                      Credit sale — use Record payment to settle
+                    </div>
+                  ) : (viewSale as any)?.payments?.length > 0 ? (
                     <div className="nexora-input text-sm bg-zinc-100 text-zinc-500 flex items-center">
                       Split payment — {(viewSale as any).payments.map((p: any) => `${SALE_PAYMENT_METHOD_LABEL[p.method] || p.method} Rs. ${p.amount?.toLocaleString()}`).join(" + ")}
                     </div>
@@ -477,6 +634,101 @@ export default function BillsPage() {
                 </div>
               </div>
             )}
+
+            {viewSale.isCredit && (() => {
+              const balance = creditBalance(viewSale);
+              const overdue = isCreditOverdue(viewSale);
+              const cancelled = viewSale.status === "cancelled";
+              return (
+                <div className={`mx-6 mt-4 rounded-lg border px-4 py-3 ${overdue ? "bg-red-50 border-red-200" : balance > 0 ? "bg-amber-50 border-amber-200" : "bg-green-50 border-green-200"}`}>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <p className={`text-sm font-semibold flex items-center gap-1.5 ${overdue ? "text-red-700" : balance > 0 ? "text-amber-800" : "text-green-700"}`}>
+                        {overdue ? <AlertTriangle size={14} /> : <Clock size={14} />}
+                        {balance > 0 ? (overdue ? "Credit sale — OVERDUE" : "Credit sale — payment pending") : "Credit sale — fully settled"}
+                      </p>
+                      <p className="text-xs text-zinc-600 mt-0.5">
+                        Due {formatDay(viewSale.creditDueDate)}
+                        {viewSale.settledAt && ` · Settled ${formatDay(viewSale.settledAt)}`}
+                      </p>
+                    </div>
+                    <div className="text-right">
+                      <p className="text-xs text-zinc-500">Paid Rs. {(viewSale.amountPaid || 0).toLocaleString()} of Rs. {viewSale.totalAmount?.toLocaleString()}</p>
+                      <p className={`text-lg font-semibold ${overdue ? "text-red-700" : balance > 0 ? "text-amber-700" : "text-green-700"}`}>
+                        Rs. {balance.toLocaleString()} <span className="text-xs font-normal">due</span>
+                      </p>
+                    </div>
+                  </div>
+
+                  {(viewSale.creditPayments?.length ?? 0) > 0 && (
+                    <div className="mt-3 border-t border-black/5 pt-2 space-y-1">
+                      <p className="text-[11px] uppercase tracking-wider text-zinc-500">Payments received</p>
+                      {viewSale.creditPayments!.map((p, i) => (
+                        <div key={i} className="flex justify-between text-xs text-zinc-700">
+                          <span>
+                            {formatDate(p.paidAt)} · {SALE_PAYMENT_METHOD_LABEL[p.method] || p.method} · {p.receivedByName}
+                            {p.note ? ` — ${p.note}` : ""}
+                          </span>
+                          <span className="font-medium">Rs. {p.amount.toLocaleString()}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {!cancelled && balance > 0 && canTakePayment && !payForm && (
+                    <button onClick={openPayForm} className="nexora-btn nexora-btn-primary text-xs py-1.5 mt-3">
+                      Record payment
+                    </button>
+                  )}
+
+                  {!cancelled && payForm && (
+                    <div className="mt-3 space-y-2 border-t border-black/5 pt-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="number"
+                          min={0}
+                          max={balance}
+                          className="nexora-input text-sm bg-white"
+                          placeholder="Amount"
+                          value={payForm.amount}
+                          onChange={(e) => setPayForm({ ...payForm, amount: e.target.value })}
+                        />
+                        <select
+                          className="nexora-input text-sm bg-white"
+                          value={payForm.method}
+                          onChange={(e) => setPayForm({ ...payForm, method: e.target.value as SalePaymentMethod })}
+                        >
+                          {CREDIT_SETTLE_METHODS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                        </select>
+                        <input
+                          className="nexora-input text-sm bg-white"
+                          placeholder="Note (optional)"
+                          value={payForm.note}
+                          onChange={(e) => setPayForm({ ...payForm, note: e.target.value })}
+                        />
+                      </div>
+                      <p className="text-[11px] text-zinc-500">
+                        {myShift
+                          ? `Added to your shift ${myShift.shiftNo} takings.`
+                          : "You have no open shift — this payment won't be counted in any cash drawer."}
+                        {Number(payForm.amount) > 0 && Number(payForm.amount) < balance && ` Rs. ${(balance - Number(payForm.amount)).toLocaleString()} will still be due.`}
+                      </p>
+                      {payError && <p className="text-xs text-red-600">{payError}</p>}
+                      <div className="flex gap-2">
+                        <button
+                          onClick={handleRecordPayment}
+                          disabled={savingPayment || !(Number(payForm.amount) > 0) || Number(payForm.amount) > balance}
+                          className="nexora-btn nexora-btn-primary text-xs py-1.5 disabled:opacity-60"
+                        >
+                          {savingPayment ? "Saving…" : `Receive Rs. ${(Number(payForm.amount) || 0).toLocaleString()}`}
+                        </button>
+                        <button onClick={() => { setPayForm(null); setPayError(""); }} className="nexora-btn nexora-btn-outline text-xs py-1.5">Cancel</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="px-6 py-4">
               {/* Summary */}

@@ -1,8 +1,9 @@
 "use client";
 import { useEffect, useState, useRef } from "react";
 import { getProducts, getCustomerByPhone, addCustomer, createSale, getBatches, getAvailableUnits, getMainCategories, getSubCategories, getCurrentOpenShift, openShift, closeShift, getJobsByStatus, updateJobStatus, getServices } from "@/lib/firestore";
-import { Product, Customer, CartItem, MainCategory, SubCategory, Shift, SalePaymentMethod, SalePaymentSplit, SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, jobServicesTotal, jobBillableServices, formatJobEstimate, Service, JobServiceItem } from "@/types";
-import { Search, Plus, Minus, Trash2, Printer, User, X, Check, Download, Mail, Wallet, Lock, Wrench, Package, Hammer, Edit2 } from "lucide-react";
+import { Product, Customer, CartItem, MainCategory, SubCategory, Shift, SalePaymentMethod, SalePaymentSplit, SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, jobServicesTotal, jobBillableServices, formatJobEstimate, Service, JobServiceItem } from "@/types";
+import { Search, Plus, Minus, Trash2, Printer, User, X, Check, Download, Mail, Wallet, Lock, Wrench, Package, Hammer, Edit2, Clock } from "lucide-react";
+import { dateInputValue } from "@/lib/dates";
 import { useAuth } from "@/hooks/useAuth";
 import { useCustomerSearch } from "@/hooks/useCustomerSearch";
 import BillPrint from "@/components/pos/BillPrint";
@@ -16,6 +17,13 @@ import RefreshButton from "@/components/ui/RefreshButton";
 // and `values` (raw inputs keyed by field id) let the line be reopened and
 // edited even if the service is changed or removed meanwhile; both are
 // stripped before the sale is saved — `fields` is the printable copy.
+// "YYYY-MM-DD" (local) n days from today — credit due-date input values.
+function dateAfterDays(n: number) {
+  const d = new Date();
+  d.setDate(d.getDate() + n);
+  return dateInputValue(d);
+}
+
 type PosServiceLine = JobServiceItem & { service: Service; values: Record<string, string | boolean> };
 
 type ServiceModalState = {
@@ -71,6 +79,11 @@ export default function SalesPage() {
   const [chargeModalMethod, setChargeModalMethod] = useState<"card" | "kokopay" | null>(null);
   const [chargePercentInput, setChargePercentInput] = useState("");
   const [amountTendered, setAmountTendered] = useState("");
+  // Credit sale (selectedMethods === ["credit"]): customer takes the goods
+  // now and pays by the due date. An optional advance can be taken up front.
+  const [creditDueDate, setCreditDueDate] = useState(() => dateAfterDays(14));
+  const [creditAdvance, setCreditAdvance] = useState("");
+  const [creditAdvanceMethod, setCreditAdvanceMethod] = useState<SalePaymentMethod>("cash");
   const [note, setNote] = useState("");
   const [completedSale, setCompletedSale] = useState<any>(null);
   const [processing, setProcessing] = useState(false);
@@ -162,6 +175,9 @@ export default function SalesPage() {
       if (d.splitAmounts && typeof d.splitAmounts === "object") setSplitAmounts(d.splitAmounts);
       if (typeof d.chargePercent === "number") setChargePercent(d.chargePercent);
       if (typeof d.amountTendered === "string") setAmountTendered(d.amountTendered);
+      if (typeof d.creditDueDate === "string" && d.creditDueDate) setCreditDueDate(d.creditDueDate);
+      if (typeof d.creditAdvance === "string") setCreditAdvance(d.creditAdvance);
+      if (typeof d.creditAdvanceMethod === "string") setCreditAdvanceMethod(d.creditAdvanceMethod);
       if (typeof d.note === "string") setNote(d.note);
       if (d.catalogTab === "products" || d.catalogTab === "services") setCatalogTab(d.catalogTab);
       if (typeof d.productSearch === "string") setProductSearch(d.productSearch);
@@ -179,6 +195,7 @@ export default function SalesPage() {
       sessionStorage.setItem(draftKey, JSON.stringify({
         cart, serviceLines, selectedCustomer, attachedJob, discount, pointsToRedeem,
         selectedMethods, splitAmounts, chargePercent, amountTendered, note,
+        creditDueDate, creditAdvance, creditAdvanceMethod,
         catalogTab, productSearch, serviceSearch, filterMainCat, filterSubCat,
       }));
     } catch {
@@ -186,6 +203,7 @@ export default function SalesPage() {
     }
   }, [draftKey, cart, serviceLines, selectedCustomer, attachedJob, discount, pointsToRedeem,
       selectedMethods, splitAmounts, chargePercent, amountTendered, note,
+      creditDueDate, creditAdvance, creditAdvanceMethod,
       catalogTab, productSearch, serviceSearch, filterMainCat, filterSubCat]);
 
   async function handleDownloadBill() {
@@ -661,6 +679,7 @@ export default function SalesPage() {
   // other legs, the card leg is the auto-filled remainder plus its fee, and
   // that fee is spread across item prices the same way.
   const isKokoPay = selectedMethods.length === 1 && selectedMethods[0] === "kokopay";
+  const isCredit = selectedMethods.length === 1 && selectedMethods[0] === "credit";
   const isSplitMode = selectedMethods.length > 1;
   const chargeMethod: "card" | "kokopay" | null =
     isKokoPay ? "kokopay" : selectedMethods.includes("card") ? "card" : null;
@@ -702,9 +721,10 @@ export default function SalesPage() {
   const toggleMethod = (value: SalePaymentMethod) => {
     // The card % stays while Card stays selected (e.g. adding Cash to make a
     // split); removing Card or leaving KokoPay clears it.
-    if (value === "card" || selectedMethods.includes("kokopay")) setChargePercent(0);
+    if (value === "card" || value === "credit" || selectedMethods.includes("kokopay")) setChargePercent(0);
     setSelectedMethods(prev => {
-      if (prev.includes("kokopay")) return [value];
+      // KokoPay and Credit are always alone — picking one, or leaving one, replaces the selection.
+      if (value === "credit" || prev.includes("kokopay") || prev.includes("credit")) return [value];
       if (prev.includes(value)) return prev.length === 1 ? prev : prev.filter(m => m !== value);
       return [...prev, value];
     });
@@ -717,9 +737,25 @@ export default function SalesPage() {
   // the only method; inside a split it just toggles like Cash/Transfer.
   const handleMethodClick = (value: SalePaymentMethod) => {
     if (value === "kokopay") openChargeModal("kokopay");
-    else if (value === "card" && !isSplitMode) openChargeModal("card");
+    else if (value === "card" && !isSplitMode && !isCredit) openChargeModal("card");
     else toggleMethod(value);
   };
+
+  // Credit needs a known customer to chase the balance with.
+  const creditCustomerName = selectedCustomer?.name || attachedJob?.customerName || "";
+  const creditAdvanceAmount = Math.max(0, Number(creditAdvance) || 0);
+  const creditBalanceDue = Math.max(0, totalAmount - creditAdvanceAmount);
+  const creditError = !isCredit
+    ? ""
+    : !creditCustomerName
+      ? "Select a customer for a credit sale"
+      : !creditDueDate
+        ? "Pick a due date"
+        : creditDueDate < dateAfterDays(0)
+          ? "Due date can't be in the past"
+          : creditAdvanceAmount >= totalAmount && totalAmount > 0
+            ? "Advance covers the full bill — use Cash/Card instead"
+            : "";
 
   // Product minimum-price check. Compared on base prices (before any
   // Card/KokoPay surcharge): the line's unit price minus its per-unit
@@ -789,6 +825,29 @@ export default function SalesPage() {
       // still need a value even on a split sale — paymentMethod falls back to
       // the largest leg so old reports/labels show something reasonable.
       const primaryMethod = payments ? payments.reduce((a, b) => (b.amount > a.amount ? b : a)).method : selectedMethods[0];
+      if (isCredit && creditError) {
+        alert(creditError);
+        setProcessing(false);
+        return;
+      }
+      const creditFields = isCredit
+        ? {
+            isCredit: true,
+            creditDueDate: new Date(`${creditDueDate}T23:59:59`),
+            creditPayments: creditAdvanceAmount > 0
+              ? [{
+                  amount: creditAdvanceAmount,
+                  method: creditAdvanceMethod,
+                  paidAt: new Date(),
+                  receivedById: user!.uid,
+                  receivedByName: userDisplayName || "Cashier",
+                  shiftId: currentShift.id,
+                  shiftNo: currentShift.shiftNo,
+                  note: "Advance at checkout",
+                }]
+              : [],
+          }
+        : {};
       const result = await createSale({
         customerId: selectedCustomer?.id || null,
         customerName: selectedCustomer?.name || attachedJob?.customerName || "Walk-in Customer",
@@ -808,8 +867,9 @@ export default function SalesPage() {
         ...(payments ? { payments } : {}),
         ...chargeFields,
         paymentStatus: "paid",
-        amountTendered: isSplitMode ? totalAmount : (Number(amountTendered) || totalAmount),
-        changeAmount: isSplitMode ? 0 : Math.max(0, change),
+        ...creditFields,
+        amountTendered: isCredit ? creditAdvanceAmount : isSplitMode ? totalAmount : (Number(amountTendered) || totalAmount),
+        changeAmount: isCredit || isSplitMode ? 0 : Math.max(0, change),
         note,
         shiftId: currentShift.id,
         shiftNo: currentShift.shiftNo,
@@ -836,7 +896,9 @@ export default function SalesPage() {
           console.error("Failed to mark job as delivered:", err);
         }
       }
-      const splits = payments ?? [{ method: primaryMethod, amount: totalAmount }];
+      const splits = isCredit
+        ? (creditAdvanceAmount > 0 ? [{ method: creditAdvanceMethod, amount: creditAdvanceAmount }] : [])
+        : payments ?? [{ method: primaryMethod, amount: totalAmount }];
       setCurrentShift(prev => {
         if (!prev) return prev;
         const next = { ...prev, salesCount: prev.salesCount + 1 };
@@ -850,7 +912,7 @@ export default function SalesPage() {
       });
       // Warranties and loyalty-point adjustments are written server-side inside
       // createSale's own transaction, so they can't drift from the sale itself.
-      setCompletedSale({ ...result, items: saleItems, jobNo: attachedJob?.jobNo, services: saleServices, subtotal, discountAmount: discount, pointsRedeemed: pointsToRedeem, totalAmount, customerName: selectedCustomer?.name || attachedJob?.customerName || "Walk-in Customer", customerPhone: selectedCustomer?.phone || attachedJob?.customerPhone, customerEmail: selectedCustomer?.email || attachedJob?.customerEmail, cashierName: userDisplayName || "Cashier", paymentMethod: primaryMethod, payments, ...chargeFields, amountTendered: isSplitMode ? totalAmount : Number(amountTendered), changeAmount: isSplitMode ? 0 : Math.max(0, change) });
+      setCompletedSale({ ...result, items: saleItems, jobNo: attachedJob?.jobNo, services: saleServices, subtotal, discountAmount: discount, pointsRedeemed: pointsToRedeem, totalAmount, customerName: selectedCustomer?.name || attachedJob?.customerName || "Walk-in Customer", customerPhone: selectedCustomer?.phone || attachedJob?.customerPhone, customerEmail: selectedCustomer?.email || attachedJob?.customerEmail, cashierName: userDisplayName || "Cashier", paymentMethod: primaryMethod, payments, ...chargeFields, ...(isCredit ? { isCredit: true, creditDueDate: new Date(`${creditDueDate}T23:59:59`), amountPaid: creditAdvanceAmount, balanceDue: creditBalanceDue, paymentStatus: creditAdvanceAmount > 0 ? "partial" : "pending", creditPayments: creditFields.creditPayments } : {}), amountTendered: isCredit ? creditAdvanceAmount : isSplitMode ? totalAmount : Number(amountTendered), changeAmount: isCredit || isSplitMode ? 0 : Math.max(0, change) });
       setBillEmailNotice("");
 
       // Fire-and-forget: don't hold up the checkout flow on the alert email.
@@ -881,6 +943,11 @@ export default function SalesPage() {
       setAmountTendered("");
       setSplitAmounts({});
       setNote("");
+      if (isCredit) {
+        setSelectedMethods(["cash"]);
+        setCreditAdvance("");
+        setCreditDueDate(dateAfterDays(14));
+      }
     } catch (err: any) {
       console.error("Checkout failed:", err);
       alert(err?.message || "Error processing sale. Please try again.");
@@ -1377,6 +1444,74 @@ export default function SalesPage() {
             ))}
           </div>
 
+          {/* Credit sale — goods now, pay later by the due date */}
+          <button
+            type="button"
+            onClick={() => (isCredit ? toggleMethod("cash") : handleMethodClick("credit"))}
+            className={`w-full flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded border transition-colors ${
+              isCredit ? "bg-amber-500 text-white border-amber-500" : "border-amber-300 text-amber-700 bg-amber-50 hover:border-amber-500"
+            }`}
+          >
+            <Clock size={13} /> {isCredit ? "Credit sale — tap to cancel" : "Credit (pay later)"}
+          </button>
+
+          {isCredit && (
+            <div className="space-y-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-amber-800 font-medium">Customer</span>
+                <span className={creditCustomerName ? "text-ink font-medium" : "text-red-600"}>
+                  {creditCustomerName || "Select a customer above"}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-amber-800 font-medium w-24 shrink-0">Due date</label>
+                <input
+                  type="date"
+                  value={creditDueDate}
+                  min={dateAfterDays(0)}
+                  onChange={e => setCreditDueDate(e.target.value)}
+                  className="nexora-input flex-1 py-1.5 text-sm bg-white"
+                />
+              </div>
+              <div className="flex gap-1">
+                {[7, 14, 30].map(n => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => setCreditDueDate(dateAfterDays(n))}
+                    className={`flex-1 py-1 text-[11px] rounded border ${creditDueDate === dateAfterDays(n) ? "bg-amber-500 text-white border-amber-500" : "border-amber-200 text-amber-700 bg-white"}`}
+                  >
+                    {n} days
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-amber-800 font-medium w-24 shrink-0">Advance paid</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={creditAdvance}
+                  onChange={e => setCreditAdvance(e.target.value)}
+                  className="nexora-input flex-1 py-1.5 text-sm bg-white"
+                  placeholder="0"
+                  title="Optional — amount the customer pays now"
+                />
+                <select
+                  value={creditAdvanceMethod}
+                  onChange={e => setCreditAdvanceMethod(e.target.value as SalePaymentMethod)}
+                  className="nexora-input w-28 py-1.5 text-sm bg-white"
+                >
+                  {CREDIT_SETTLE_METHODS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+                </select>
+              </div>
+              <div className="flex items-baseline justify-between border-t border-dashed border-amber-200 pt-2">
+                <span className="text-xs font-medium text-amber-800">Balance due</span>
+                <span className="text-base font-semibold text-amber-700">Rs. {creditBalanceDue.toLocaleString()}</span>
+              </div>
+              {creditError && hasBillLines && <p className="text-xs text-red-600">{creditError}</p>}
+            </div>
+          )}
+
           {chargeMethod && (isKokoPay || chargePercent > 0) && (
             <div className="flex items-center justify-between text-xs bg-zinc-50 rounded px-3 py-2">
               <span className="text-zinc-500">
@@ -1459,15 +1594,18 @@ export default function SalesPage() {
               !hasBillLines ||
               processing ||
               !currentShift ||
-              (isSplitMode && (splitRemaining !== 0 || selectedMethods.some(m => legAmount(m) <= 0)))
+              (isSplitMode && (splitRemaining !== 0 || selectedMethods.some(m => legAmount(m) <= 0))) ||
+              (isCredit && !!creditError)
             }
-            className="nexora-btn nexora-btn-primary w-full justify-center py-3 text-base"
+            className={`nexora-btn w-full justify-center py-3 text-base ${isCredit ? "bg-amber-500 hover:bg-amber-600 text-white border-amber-500" : "nexora-btn-primary"}`}
           >
             {processing
               ? "Processing…"
               : !shiftLoading && !currentShift
                 ? "Open a shift to check out"
-                : `Checkout — Rs. ${totalAmount.toLocaleString()}`}
+                : isCredit
+                  ? `Credit sale — Rs. ${creditBalanceDue.toLocaleString()} due`
+                  : `Checkout — Rs. ${totalAmount.toLocaleString()}`}
           </button>
         </div>
       </div>
@@ -2129,9 +2267,16 @@ export default function SalesPage() {
               <div className="w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-4">
                 <Check size={22} className="text-green-600" />
               </div>
-              <h2 className="font-prata text-xl text-ink mb-1">Sale Complete</h2>
+              <h2 className="font-prata text-xl text-ink mb-1">{completedSale.isCredit ? "Credit Sale Saved" : "Sale Complete"}</h2>
               <p className="text-zinc-500 text-sm mb-1">{completedSale.invoiceNo}</p>
               <p className="text-2xl font-prata text-ink mt-3">Rs. {completedSale.totalAmount?.toLocaleString()}</p>
+              {completedSale.isCredit && (
+                <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-sm text-amber-800">
+                  {completedSale.amountPaid > 0 && <p>Advance: Rs. {completedSale.amountPaid.toLocaleString()}</p>}
+                  <p className="font-semibold">Balance due: Rs. {completedSale.balanceDue?.toLocaleString()}</p>
+                  <p className="text-xs">Due by {completedSale.creditDueDate?.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}</p>
+                </div>
+              )}
               {completedSale.change > 0 && (
                 <p className="text-green-600 text-sm mt-1">Change: Rs. {completedSale.change.toLocaleString()}</p>
               )}
