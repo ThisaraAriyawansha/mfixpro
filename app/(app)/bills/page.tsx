@@ -10,9 +10,45 @@ import { useAuth } from "@/hooks/useAuth";
 import { downloadElementAsPdf, getElementPdfBase64 } from "@/lib/pdf";
 import AccessRestricted from "@/components/ui/AccessRestricted";
 import type { Sale, SalePaymentMethod } from "@/types";
-import { SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, creditBalance, isCreditOverdue } from "@/types";
+import { SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, creditBalance, isCreditOverdue, salePaymentSplits } from "@/types";
 
 type CreditFilter = "all" | "credit" | "outstanding" | "overdue";
+type MethodFilter = "all" | SalePaymentMethod;
+
+const METHOD_FILTERS: [MethodFilter, string][] = [
+  ["all", "All methods"],
+  ...SALE_PAYMENT_METHODS.map((m) => [m.value, m.label] as [MethodFilter, string]),
+  ["credit", "Credit"],
+];
+
+// Soft, low-contrast tone per payment method — enough to tell methods apart
+// at a glance without pulling the eye away from the numbers.
+const METHOD_TONE: Record<string, { badge: string; dot: string; active: string }> = {
+  cash: { badge: "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200", dot: "bg-emerald-500", active: "bg-emerald-600 text-white border-emerald-600" },
+  card: { badge: "bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200", dot: "bg-sky-500", active: "bg-sky-600 text-white border-sky-600" },
+  transfer: { badge: "bg-indigo-50 text-indigo-700 ring-1 ring-inset ring-indigo-200", dot: "bg-indigo-500", active: "bg-indigo-600 text-white border-indigo-600" },
+  kokopay: { badge: "bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200", dot: "bg-rose-400", active: "bg-rose-500 text-white border-rose-500" },
+  credit: { badge: "bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200", dot: "bg-amber-500", active: "bg-amber-500 text-white border-amber-500" },
+};
+const NEUTRAL_BADGE = "bg-zinc-100 text-zinc-700 ring-1 ring-inset ring-zinc-200";
+
+function MethodBadge({ method, children }: { method: string; children: React.ReactNode }) {
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${METHOD_TONE[method]?.badge || NEUTRAL_BADGE}`}>
+      {children}
+    </span>
+  );
+}
+
+// Money a bill brought in through one method: its own payment legs, plus
+// any credit-bill payments received with that method. "credit" means the
+// bill was sold on credit (its full value).
+function saleMethodAmount(s: Sale, m: SalePaymentMethod) {
+  if (m === "credit") return s.isCredit ? s.totalAmount || 0 : 0;
+  const direct = s.isCredit ? 0 : salePaymentSplits(s).filter((p) => p.method === m).reduce((t, p) => t + (p.amount || 0), 0);
+  const credit = (s.creditPayments || []).filter((p) => p.method === m).reduce((t, p) => t + (p.amount || 0), 0);
+  return direct + credit;
+}
 
 function formatDay(ts: any) {
   if (!ts) return "—";
@@ -44,8 +80,14 @@ function saleChargeLabel(s: ChargeFields & Pick<Sale, "payments">) {
   return s.payments && s.payments.length > 1 ? "Card charge share" : `${s.cardChargePercent}% Card`;
 }
 
+// Local calendar date (YYYY-MM-DD) — toISOString() is UTC, which shows
+// yesterday's date before 05:30 in Sri Lanka.
+function localDateStr(d: Date) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 function todayStr() {
-  return new Date().toISOString().slice(0, 10);
+  return localDateStr(new Date());
 }
 
 // Bills defaults to the last 30 days instead of loading every invoice ever
@@ -55,7 +97,7 @@ function todayStr() {
 function daysAgoStr(n: number) {
   const d = new Date();
   d.setDate(d.getDate() - n);
-  return d.toISOString().slice(0, 10);
+  return localDateStr(d);
 }
 
 export default function BillsPage() {
@@ -91,6 +133,7 @@ export default function BillsPage() {
   // the "record payment" form in the bill modal.
   const [openCredit, setOpenCredit] = useState<Sale[]>([]);
   const [creditFilter, setCreditFilter] = useState<CreditFilter>("all");
+  const [methodFilter, setMethodFilter] = useState<MethodFilter>("all");
   const [payForm, setPayForm] = useState<{ amount: string; method: SalePaymentMethod; note: string } | null>(null);
   const [savingPayment, setSavingPayment] = useState(false);
   const [payError, setPayError] = useState("");
@@ -167,7 +210,7 @@ export default function BillsPage() {
 
   useEffect(() => {
     setPage(1);
-  }, [search, fromDate, toDate, creditFilter]);
+  }, [search, fromDate, toDate, creditFilter, methodFilter]);
 
   const openSale = async (id: string) => {
     const full = await getSale(id);
@@ -283,7 +326,9 @@ export default function BillsPage() {
   // "outstanding"/"overdue" credit filters ignore the date range — an old
   // unpaid credit bill must never drop out of sight just because it's old.
   const source = creditFilter === "outstanding" || creditFilter === "overdue" ? openCredit : sales;
-  const filtered = source
+  // Everything except the payment-method filter — the per-method totals use
+  // this so every method's figure stays visible while one method is picked.
+  const beforeMethod = source
     .filter((s) =>
       creditFilter === "credit" ? s.isCredit
         : creditFilter === "overdue" ? isCreditOverdue(s)
@@ -293,7 +338,9 @@ export default function BillsPage() {
       (s) =>
         s.invoiceNo?.toLowerCase().includes(search.toLowerCase()) ||
         s.customerName?.toLowerCase().includes(search.toLowerCase())
-    )
+    );
+  const filtered = beforeMethod
+    .filter((s) => methodFilter === "all" || saleMethodAmount(s, methodFilter) > 0)
     .sort((a, b) => {
       if (creditFilter !== "outstanding" && creditFilter !== "overdue") return 0;
       const da = a.creditDueDate?.toDate ? a.creditDueDate.toDate().getTime() : 0;
@@ -305,9 +352,31 @@ export default function BillsPage() {
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const paginated = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  // With a method picked, the header total is the money taken through that
+  // method (a Cash + Card split bill only counts its cash leg under Cash).
   const filteredTotal = filtered
     .filter((s) => s.status !== "cancelled")
-    .reduce((sum, s) => sum + (s.totalAmount || 0), 0);
+    .reduce((sum, s) => sum + (methodFilter === "all" ? s.totalAmount || 0 : saleMethodAmount(s, methodFilter)), 0);
+
+  // Per-method totals for the bills currently listed (same date range,
+  // search and Bills tab), so each method's takings show side by side.
+  const listedActive = filtered.filter((s) => s.status !== "cancelled");
+  const beforeMethodActive = beforeMethod.filter((s) => s.status !== "cancelled");
+  const methodTotals = METHOD_FILTERS.filter(([k]) => k !== "all").map(([key, label]) => ({
+    key: key as SalePaymentMethod,
+    label: key === "credit" ? "On credit" : label,
+    amount: beforeMethodActive.reduce((t, s) => t + saleMethodAmount(s, key as SalePaymentMethod), 0),
+  }));
+
+  const isToday = fromDate === todayStr() && toDate === todayStr();
+  const isYesterday = fromDate === daysAgoStr(1) && toDate === daysAgoStr(1);
+  const rangeLabel = isToday
+    ? "Today"
+    : isYesterday
+      ? "Yesterday"
+    : fromDate && toDate
+      ? fromDate === toDate ? formatDay(new Date(`${fromDate}T00:00:00`)) : `${formatDay(new Date(`${fromDate}T00:00:00`))} – ${formatDay(new Date(`${toDate}T00:00:00`))}`
+      : "All time";
 
   const formatDate = (ts: any) => {
     if (!ts) return "—";
@@ -323,10 +392,6 @@ export default function BillsPage() {
         <div>
           <h1 className="font-prata text-2xl text-ink">Bills</h1>
           <p className="text-zinc-500 text-sm mt-1">{totalInvoices} total invoices</p>
-        </div>
-        <div className="sm:text-right">
-          <p className="text-xs text-zinc-400 uppercase tracking-wider">Total · {filtered.length} invoices</p>
-          <p className="font-poppins font-semibold text-xl text-ink">Rs. {filteredTotal.toLocaleString()}</p>
         </div>
       </div>
 
@@ -353,64 +418,147 @@ export default function BillsPage() {
         </button>
       )}
 
-      <div className="flex flex-wrap gap-2 mb-3">
-        {([
-          ["all", "All bills"],
-          ["credit", "Credit sales"],
-          ["outstanding", `Unpaid credit${openCredit.length ? ` (${openCredit.length})` : ""}`],
-          ["overdue", `Overdue${overdueBills.length ? ` (${overdueBills.length})` : ""}`],
-        ] as [CreditFilter, string][]).map(([key, label]) => (
-          <button
-            key={key}
-            onClick={() => setCreditFilter(key)}
-            className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
-              creditFilter === key
-                ? key === "overdue" ? "bg-red-600 text-white border-red-600"
-                  : key === "all" ? "bg-black text-white border-black"
-                  : "bg-amber-500 text-white border-amber-500"
-                : "border-zinc-200 text-zinc-600 hover:border-zinc-400"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="nexora-card p-4 mb-4 space-y-4">
+        {/* Search + dates */}
+        <div className="flex flex-col lg:flex-row lg:items-center gap-3">
+          <div className="relative flex-1 min-w-0">
+            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
+            <input
+              className="nexora-input pl-9 w-full"
+              placeholder="Search invoice no. or customer…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 sm:flex">
+            <input
+              type="date"
+              aria-label="From date"
+              className="nexora-input w-full min-w-0 sm:w-auto"
+              value={fromDate}
+              max={toDate || undefined}
+              onChange={(e) => setFromDate(e.target.value)}
+            />
+            <span className="text-zinc-300 text-xs">to</span>
+            <input
+              type="date"
+              aria-label="To date"
+              className="nexora-input w-full min-w-0 sm:w-auto"
+              value={toDate}
+              min={fromDate || undefined}
+              onChange={(e) => setToDate(e.target.value)}
+            />
+            </div>
+            <div className="flex items-center gap-2">
+            <div className="flex flex-1 sm:flex-none rounded-lg border border-zinc-200 p-0.5">
+              {([
+                ["Yesterday", isYesterday, () => { setFromDate(daysAgoStr(1)); setToDate(daysAgoStr(1)); }],
+                ["Today", isToday, () => { setFromDate(todayStr()); setToDate(todayStr()); }],
+              ] as [string, boolean, () => void][]).map(([label, active, onClick]) => (
+                <button
+                  key={label}
+                  onClick={onClick}
+                  className={`flex-1 sm:flex-none px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                    active ? "bg-black text-white" : "text-zinc-600 hover:bg-zinc-100"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {(fromDate || toDate) && (
+              <button
+                onClick={() => { setFromDate(""); setToDate(""); }}
+                className="text-xs text-zinc-500 hover:text-ink px-2"
+              >
+                Clear
+              </button>
+            )}
+            </div>
+          </div>
+        </div>
+
+        {/* Chip filters */}
+        <div className="border-t border-zinc-100 pt-4 space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2">
+            <span className="sm:w-16 shrink-0 text-[11px] uppercase tracking-wider text-zinc-400">Bills</span>
+            <div className="flex gap-2 overflow-x-auto sm:flex-wrap sm:overflow-visible -mx-4 px-4 sm:mx-0 sm:px-0 pb-1 sm:pb-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {([
+              ["all", "All bills"],
+              ["credit", "Credit sales"],
+              ["outstanding", `Unpaid credit${openCredit.length ? ` (${openCredit.length})` : ""}`],
+              ["overdue", `Overdue${overdueBills.length ? ` (${overdueBills.length})` : ""}`],
+            ] as [CreditFilter, string][]).map(([key, label]) => (
+              <button
+                key={key}
+                onClick={() => setCreditFilter(key)}
+                className={`shrink-0 whitespace-nowrap px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
+                  creditFilter === key
+                    ? key === "overdue" ? "bg-red-600 text-white border-red-600"
+                      : key === "all" ? "bg-black text-white border-black"
+                      : "bg-amber-500 text-white border-amber-500"
+                    : "border-zinc-200 text-zinc-600 hover:border-zinc-400"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+            </div>
+          </div>
+          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2">
+            <span className="sm:w-16 shrink-0 text-[11px] uppercase tracking-wider text-zinc-400">Payment</span>
+            <div className="flex gap-2 overflow-x-auto sm:flex-wrap sm:overflow-visible -mx-4 px-4 sm:mx-0 sm:px-0 pb-1 sm:pb-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {METHOD_FILTERS.map(([key, label]) => (
+              <button
+                key={key}
+                onClick={() => setMethodFilter(key)}
+                className={`shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
+                  methodFilter === key
+                    ? key === "all" ? "bg-black text-white border-black" : METHOD_TONE[key].active
+                    : "border-zinc-200 text-zinc-600 hover:border-zinc-400"
+                }`}
+              >
+                {key !== "all" && (
+                  <span className={`h-1.5 w-1.5 rounded-full ${methodFilter === key ? "bg-white/80" : METHOD_TONE[key].dot}`} />
+                )}
+                {label}
+              </button>
+            ))}
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 mb-6">
-        <div className="relative flex-1 min-w-[200px] sm:max-w-sm">
-          <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
-          <input
-            className="nexora-input pl-9"
-            placeholder="Search invoice no. or customer…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
+      <div className="nexora-card mb-4 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm text-zinc-600">
+            <span className="font-medium text-ink">
+              {methodFilter === "all" ? "All payments" : SALE_PAYMENT_METHOD_LABEL[methodFilter]}
+            </span>
+            {" · "}{rangeLabel}{" · "}{listedActive.length} bills
+          </p>
+          <p className="font-poppins font-semibold text-xl text-ink">Rs. {filteredTotal.toLocaleString()}</p>
         </div>
-        <input
-          type="date"
-          aria-label="From date"
-          className="nexora-input w-auto"
-          value={fromDate}
-          max={toDate || undefined}
-          onChange={(e) => setFromDate(e.target.value)}
-        />
-        <span className="text-zinc-300 text-xs">–</span>
-        <input
-          type="date"
-          aria-label="To date"
-          className="nexora-input w-auto"
-          value={toDate}
-          min={fromDate || undefined}
-          onChange={(e) => setToDate(e.target.value)}
-        />
-        {(fromDate || toDate) && (
-          <button
-            onClick={() => { setFromDate(""); setToDate(""); }}
-            className="nexora-btn nexora-btn-ghost text-xs py-2"
-          >
-            Clear
-          </button>
-        )}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 mt-3 pt-3 border-t border-zinc-100">
+          {methodTotals.map(({ key, label, amount }) => (
+            <button
+              key={key}
+              onClick={() => setMethodFilter(methodFilter === key ? "all" : key)}
+              className={`text-left rounded-lg border px-3 py-2 transition-colors ${
+                methodFilter === key ? "border-zinc-400 bg-zinc-50" : "border-zinc-100 hover:border-zinc-300"
+              }`}
+            >
+              <p className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500">
+                <span className={`h-1.5 w-1.5 rounded-full ${METHOD_TONE[key].dot}`} />
+                {label}
+              </p>
+              <p className={`text-sm font-semibold mt-0.5 ${amount > 0 ? "text-ink" : "text-zinc-300"}`}>
+                Rs. {amount.toLocaleString()}
+              </p>
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="nexora-card overflow-x-auto">
@@ -451,12 +599,12 @@ export default function BillsPage() {
                     {(sale as any).payments?.length > 0 ? (
                       <div className="flex flex-wrap gap-1">
                         {(sale as any).payments.map((p: any, i: number) => (
-                          <span key={i} className="badge badge-default">{SALE_PAYMENT_METHOD_LABEL[p.method] || p.method}</span>
+                          <MethodBadge key={i} method={p.method}>{SALE_PAYMENT_METHOD_LABEL[p.method] || p.method}</MethodBadge>
                         ))}
                       </div>
                     ) : sale.isCredit ? (
                       <div>
-                        <span className="badge bg-amber-100 text-amber-800 inline-flex items-center gap-1"><Clock size={10} /> Credit</span>
+                        <MethodBadge method="credit"><Clock size={10} /> Credit</MethodBadge>
                         {owing && (
                           <p className={`text-[11px] mt-1 ${overdue ? "text-red-600 font-medium" : "text-amber-700"}`}>
                             {overdue ? "Overdue since" : "Due"} {formatDay(sale.creditDueDate)}
@@ -464,7 +612,7 @@ export default function BillsPage() {
                         )}
                       </div>
                     ) : (
-                      <span className="badge badge-default">{SALE_PAYMENT_METHOD_LABEL[sale.paymentMethod] || sale.paymentMethod}</span>
+                      <MethodBadge method={sale.paymentMethod}>{SALE_PAYMENT_METHOD_LABEL[sale.paymentMethod] || sale.paymentMethod}</MethodBadge>
                     )}
                   </td>
                   <td className="px-4 py-3 font-medium text-ink">
