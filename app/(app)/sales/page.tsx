@@ -84,6 +84,9 @@ export default function SalesPage() {
   const [creditDueDate, setCreditDueDate] = useState(() => dateAfterDays(14));
   const [creditAdvance, setCreditAdvance] = useState("");
   const [creditAdvanceMethod, setCreditAdvanceMethod] = useState<SalePaymentMethod>("cash");
+  // Same "credit" method, two flavours: "credit" (goods now, pay later) or
+  // "advance" (customer pays a deposit now, the balance on a later date).
+  const [creditKind, setCreditKind] = useState<"credit" | "advance">("credit");
   const [note, setNote] = useState("");
   const [completedSale, setCompletedSale] = useState<any>(null);
   const [processing, setProcessing] = useState(false);
@@ -178,6 +181,7 @@ export default function SalesPage() {
       if (typeof d.creditDueDate === "string" && d.creditDueDate) setCreditDueDate(d.creditDueDate);
       if (typeof d.creditAdvance === "string") setCreditAdvance(d.creditAdvance);
       if (typeof d.creditAdvanceMethod === "string") setCreditAdvanceMethod(d.creditAdvanceMethod);
+      if (d.creditKind === "credit" || d.creditKind === "advance") setCreditKind(d.creditKind);
       if (typeof d.note === "string") setNote(d.note);
       if (d.catalogTab === "products" || d.catalogTab === "services") setCatalogTab(d.catalogTab);
       if (typeof d.productSearch === "string") setProductSearch(d.productSearch);
@@ -195,7 +199,7 @@ export default function SalesPage() {
       sessionStorage.setItem(draftKey, JSON.stringify({
         cart, serviceLines, selectedCustomer, attachedJob, discount, pointsToRedeem,
         selectedMethods, splitAmounts, chargePercent, amountTendered, note,
-        creditDueDate, creditAdvance, creditAdvanceMethod,
+        creditDueDate, creditAdvance, creditAdvanceMethod, creditKind,
         catalogTab, productSearch, serviceSearch, filterMainCat, filterSubCat,
       }));
     } catch {
@@ -203,7 +207,7 @@ export default function SalesPage() {
     }
   }, [draftKey, cart, serviceLines, selectedCustomer, attachedJob, discount, pointsToRedeem,
       selectedMethods, splitAmounts, chargePercent, amountTendered, note,
-      creditDueDate, creditAdvance, creditAdvanceMethod,
+      creditDueDate, creditAdvance, creditAdvanceMethod, creditKind,
       catalogTab, productSearch, serviceSearch, filterMainCat, filterSubCat]);
 
   async function handleDownloadBill() {
@@ -745,17 +749,30 @@ export default function SalesPage() {
   const creditCustomerName = selectedCustomer?.name || attachedJob?.customerName || "";
   const creditAdvanceAmount = Math.max(0, Number(creditAdvance) || 0);
   const creditBalanceDue = Math.max(0, totalAmount - creditAdvanceAmount);
+  const isAdvance = isCredit && creditKind === "advance";
   const creditError = !isCredit
     ? ""
     : !creditCustomerName
-      ? "Select a customer for a credit sale"
+      ? `Select a customer for ${isAdvance ? "an advance" : "a credit"} sale`
       : !creditDueDate
-        ? "Pick a due date"
+        ? isAdvance ? "Pick the balance payment date" : "Pick a due date"
         : creditDueDate < dateAfterDays(0)
-          ? "Due date can't be in the past"
-          : creditAdvanceAmount >= totalAmount && totalAmount > 0
-            ? "Advance covers the full bill — use Cash/Card instead"
-            : "";
+          ? "Date can't be in the past"
+          : isAdvance && !(creditAdvanceAmount > 0)
+            ? "Enter the advance amount"
+            : creditAdvanceAmount >= totalAmount && totalAmount > 0
+              ? "Advance covers the full bill — use Cash/Card instead"
+              : "";
+  // Switch into credit/advance mode (or back to plain cash when tapping the active one).
+  const pickBalanceMode = (kind: "credit" | "advance") => {
+    if (isCredit && creditKind === kind) {
+      toggleMethod("cash");
+      return;
+    }
+    if (kind !== creditKind) setCreditDueDate(dateAfterDays(kind === "advance" ? 10 : 14));
+    setCreditKind(kind);
+    if (!isCredit) handleMethodClick("credit");
+  };
 
   // Product minimum-price check. Compared on base prices (before any
   // Card/KokoPay surcharge): the line's unit price minus its per-unit
@@ -833,6 +850,7 @@ export default function SalesPage() {
       const creditFields = isCredit
         ? {
             isCredit: true,
+            creditKind,
             creditDueDate: new Date(`${creditDueDate}T23:59:59`),
             creditPayments: creditAdvanceAmount > 0
               ? [{
@@ -843,7 +861,7 @@ export default function SalesPage() {
                   receivedByName: userDisplayName || "Cashier",
                   shiftId: currentShift.id,
                   shiftNo: currentShift.shiftNo,
-                  note: "Advance at checkout",
+                  note: isAdvance ? "Advance payment" : "Advance at checkout",
                 }]
               : [],
           }
@@ -912,7 +930,7 @@ export default function SalesPage() {
       });
       // Warranties and loyalty-point adjustments are written server-side inside
       // createSale's own transaction, so they can't drift from the sale itself.
-      setCompletedSale({ ...result, items: saleItems, jobNo: attachedJob?.jobNo, services: saleServices, subtotal, discountAmount: discount, pointsRedeemed: pointsToRedeem, totalAmount, customerName: selectedCustomer?.name || attachedJob?.customerName || "Walk-in Customer", customerPhone: selectedCustomer?.phone || attachedJob?.customerPhone, customerEmail: selectedCustomer?.email || attachedJob?.customerEmail, cashierName: userDisplayName || "Cashier", paymentMethod: primaryMethod, payments, ...chargeFields, ...(isCredit ? { isCredit: true, creditDueDate: new Date(`${creditDueDate}T23:59:59`), amountPaid: creditAdvanceAmount, balanceDue: creditBalanceDue, paymentStatus: creditAdvanceAmount > 0 ? "partial" : "pending", creditPayments: creditFields.creditPayments } : {}), amountTendered: isCredit ? creditAdvanceAmount : isSplitMode ? totalAmount : Number(amountTendered), changeAmount: isCredit || isSplitMode ? 0 : Math.max(0, change) });
+      setCompletedSale({ ...result, items: saleItems, jobNo: attachedJob?.jobNo, services: saleServices, subtotal, discountAmount: discount, pointsRedeemed: pointsToRedeem, totalAmount, customerName: selectedCustomer?.name || attachedJob?.customerName || "Walk-in Customer", customerPhone: selectedCustomer?.phone || attachedJob?.customerPhone, customerEmail: selectedCustomer?.email || attachedJob?.customerEmail, cashierName: userDisplayName || "Cashier", paymentMethod: primaryMethod, payments, ...chargeFields, ...(isCredit ? { isCredit: true, creditKind, creditDueDate: new Date(`${creditDueDate}T23:59:59`), amountPaid: creditAdvanceAmount, balanceDue: creditBalanceDue, paymentStatus: creditAdvanceAmount > 0 ? "partial" : "pending", creditPayments: creditFields.creditPayments } : {}), amountTendered: isCredit ? creditAdvanceAmount : isSplitMode ? totalAmount : Number(amountTendered), changeAmount: isCredit || isSplitMode ? 0 : Math.max(0, change) });
       setBillEmailNotice("");
 
       // Fire-and-forget: don't hold up the checkout flow on the alert email.
@@ -946,6 +964,7 @@ export default function SalesPage() {
       if (isCredit) {
         setSelectedMethods(["cash"]);
         setCreditAdvance("");
+        setCreditKind("credit");
         setCreditDueDate(dateAfterDays(14));
       }
     } catch (err: any) {
@@ -1444,73 +1463,105 @@ export default function SalesPage() {
             ))}
           </div>
 
-          {/* Credit sale — goods now, pay later by the due date */}
-          <button
-            type="button"
-            onClick={() => (isCredit ? toggleMethod("cash") : handleMethodClick("credit"))}
-            className={`w-full flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded border transition-colors ${
-              isCredit ? "bg-amber-500 text-white border-amber-500" : "border-amber-300 text-amber-700 bg-amber-50 hover:border-amber-500"
-            }`}
-          >
-            <Clock size={13} /> {isCredit ? "Credit sale — tap to cancel" : "Credit (pay later)"}
-          </button>
+          {/* Advance payment (deposit now, balance later) / Credit sale (goods now, pay later) */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => pickBalanceMode("advance")}
+              title={isAdvance ? "Tap again to cancel advance" : "Customer pays a deposit now, balance later"}
+              className={`flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-medium rounded border whitespace-nowrap transition-colors ${
+                isAdvance ? "bg-violet-600 text-white border-violet-600" : "border-violet-300 text-violet-700 bg-violet-50 hover:border-violet-500"
+              }`}
+            >
+              <Wallet size={13} className="shrink-0" /> Advance payment {isAdvance && <X size={12} className="shrink-0 opacity-80" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => pickBalanceMode("credit")}
+              title={isCredit && !isAdvance ? "Tap again to cancel credit" : "Customer takes the goods now, pays later"}
+              className={`flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-medium rounded border whitespace-nowrap transition-colors ${
+                isCredit && !isAdvance ? "bg-amber-500 text-white border-amber-500" : "border-amber-300 text-amber-700 bg-amber-50 hover:border-amber-500"
+              }`}
+            >
+              <Clock size={13} className="shrink-0" /> Credit (pay later) {isCredit && !isAdvance && <X size={12} className="shrink-0 opacity-80" />}
+            </button>
+          </div>
 
-          {isCredit && (
-            <div className="space-y-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-3">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-amber-800 font-medium">Customer</span>
-                <span className={creditCustomerName ? "text-ink font-medium" : "text-red-600"}>
+          {isCredit && (() => {
+            // One colour theme per mode so the panel never mixes violet and amber.
+            const t = isAdvance
+              ? { panel: "border-violet-200 bg-violet-50", label: "text-violet-900", accent: "text-violet-700", chipOn: "bg-violet-600 text-white border-violet-600", chipOff: "border-violet-200 text-violet-700 bg-white hover:border-violet-400", divider: "border-violet-200" }
+              : { panel: "border-amber-200 bg-amber-50", label: "text-amber-800", accent: "text-amber-700", chipOn: "bg-amber-500 text-white border-amber-500", chipOff: "border-amber-200 text-amber-700 bg-white hover:border-amber-400", divider: "border-amber-200" };
+            return (
+            <div className={`space-y-2.5 rounded-lg border px-3 py-3 ${t.panel}`}>
+              {isAdvance && (
+                <p className={`text-[11px] leading-snug ${t.accent}`}>
+                  Take an advance now — collect the balance later from Bills → Record payment.
+                </p>
+              )}
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className={`${t.label} font-medium`}>Customer</span>
+                <span className={`truncate ${creditCustomerName ? "text-ink font-medium" : "text-red-600"}`}>
                   {creditCustomerName || "Select a customer above"}
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                <label className="text-xs text-amber-800 font-medium w-24 shrink-0">Due date</label>
+                <label className={`text-xs ${t.label} font-medium w-24 shrink-0`}>{isAdvance ? "Balance by" : "Due date"}</label>
                 <input
                   type="date"
                   value={creditDueDate}
                   min={dateAfterDays(0)}
                   onChange={e => setCreditDueDate(e.target.value)}
-                  className="nexora-input flex-1 py-1.5 text-sm bg-white"
+                  className="nexora-input flex-1 min-w-0 py-1.5 text-sm bg-white"
                 />
               </div>
               <div className="flex gap-1">
-                {[7, 14, 30].map(n => (
+                {(isAdvance ? [7, 10, 14, 30] : [7, 14, 30]).map(n => (
                   <button
                     key={n}
                     type="button"
                     onClick={() => setCreditDueDate(dateAfterDays(n))}
-                    className={`flex-1 py-1 text-[11px] rounded border ${creditDueDate === dateAfterDays(n) ? "bg-amber-500 text-white border-amber-500" : "border-amber-200 text-amber-700 bg-white"}`}
+                    className={`flex-1 py-1 text-[11px] font-medium rounded border transition-colors ${creditDueDate === dateAfterDays(n) ? t.chipOn : t.chipOff}`}
                   >
                     {n} days
                   </button>
                 ))}
               </div>
               <div className="flex items-center gap-2">
-                <label className="text-xs text-amber-800 font-medium w-24 shrink-0">Advance paid</label>
+                <label className={`text-xs ${t.label} font-medium w-24 shrink-0`}>Advance paid{isAdvance && <span className="text-red-600"> *</span>}</label>
                 <input
                   type="number"
                   min={0}
                   value={creditAdvance}
                   onChange={e => setCreditAdvance(e.target.value)}
-                  className="nexora-input flex-1 py-1.5 text-sm bg-white"
-                  placeholder="0"
-                  title="Optional — amount the customer pays now"
+                  className="nexora-input flex-1 min-w-0 py-1.5 text-sm bg-white"
+                  placeholder={isAdvance ? "e.g. 500" : "0"}
+                  title={isAdvance ? "Amount the customer pays now" : "Optional — amount the customer pays now"}
                 />
                 <select
                   value={creditAdvanceMethod}
                   onChange={e => setCreditAdvanceMethod(e.target.value as SalePaymentMethod)}
-                  className="nexora-input w-28 py-1.5 text-sm bg-white"
+                  className="nexora-input w-24 shrink-0 py-1.5 text-sm bg-white"
                 >
                   {CREDIT_SETTLE_METHODS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
                 </select>
               </div>
-              <div className="flex items-baseline justify-between border-t border-dashed border-amber-200 pt-2">
-                <span className="text-xs font-medium text-amber-800">Balance due</span>
-                <span className="text-base font-semibold text-amber-700">Rs. {creditBalanceDue.toLocaleString()}</span>
+              <div className={`space-y-1 border-t border-dashed ${t.divider} pt-2`}>
+                {isAdvance && (
+                  <div className="flex items-baseline justify-between text-xs text-zinc-500">
+                    <span>Bill total</span>
+                    <span>Rs. {totalAmount.toLocaleString()}</span>
+                  </div>
+                )}
+                <div className="flex items-baseline justify-between">
+                  <span className={`text-xs font-medium ${t.label}`}>{isAdvance ? "Balance to pay" : "Balance due"}</span>
+                  <span className={`text-base font-semibold ${t.accent}`}>Rs. {creditBalanceDue.toLocaleString()}</span>
+                </div>
               </div>
               {creditError && hasBillLines && <p className="text-xs text-red-600">{creditError}</p>}
             </div>
-          )}
+            );
+          })()}
 
           {chargeMethod && (isKokoPay || chargePercent > 0) && (
             <div className="flex items-center justify-between text-xs bg-zinc-50 rounded px-3 py-2">
@@ -1597,13 +1648,15 @@ export default function SalesPage() {
               (isSplitMode && (splitRemaining !== 0 || selectedMethods.some(m => legAmount(m) <= 0))) ||
               (isCredit && !!creditError)
             }
-            className={`nexora-btn w-full justify-center py-3 text-base ${isCredit ? "bg-amber-500 hover:bg-amber-600 text-white border-amber-500" : "nexora-btn-primary"}`}
+            className={`nexora-btn w-full justify-center py-3 text-base ${isAdvance ? "bg-violet-600 hover:bg-violet-700 text-white border-violet-600" : isCredit ? "bg-amber-500 hover:bg-amber-600 text-white border-amber-500" : "nexora-btn-primary"}`}
           >
             {processing
               ? "Processing…"
               : !shiftLoading && !currentShift
                 ? "Open a shift to check out"
-                : isCredit
+                : isAdvance
+                  ? `Take advance Rs. ${creditAdvanceAmount.toLocaleString()} — Rs. ${creditBalanceDue.toLocaleString()} balance`
+                  : isCredit
                   ? `Credit sale — Rs. ${creditBalanceDue.toLocaleString()} due`
                   : `Checkout — Rs. ${totalAmount.toLocaleString()}`}
           </button>
@@ -2267,14 +2320,14 @@ export default function SalesPage() {
               <div className="w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-4">
                 <Check size={22} className="text-green-600" />
               </div>
-              <h2 className="font-prata text-xl text-ink mb-1">{completedSale.isCredit ? "Credit Sale Saved" : "Sale Complete"}</h2>
+              <h2 className="font-prata text-xl text-ink mb-1">{completedSale.isCredit ? (completedSale.creditKind === "advance" ? "Advance Payment Saved" : "Credit Sale Saved") : "Sale Complete"}</h2>
               <p className="text-zinc-500 text-sm mb-1">{completedSale.invoiceNo}</p>
               <p className="text-2xl font-prata text-ink mt-3">Rs. {completedSale.totalAmount?.toLocaleString()}</p>
               {completedSale.isCredit && (
-                <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-sm text-amber-800">
+                <div className={`mt-3 rounded-lg border px-3 py-2 text-sm ${completedSale.creditKind === "advance" ? "bg-violet-50 border-violet-200 text-violet-800" : "bg-amber-50 border-amber-200 text-amber-800"}`}>
                   {completedSale.amountPaid > 0 && <p>Advance: Rs. {completedSale.amountPaid.toLocaleString()}</p>}
-                  <p className="font-semibold">Balance due: Rs. {completedSale.balanceDue?.toLocaleString()}</p>
-                  <p className="text-xs">Due by {completedSale.creditDueDate?.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}</p>
+                  <p className="font-semibold">{completedSale.creditKind === "advance" ? "Balance to pay" : "Balance due"}: Rs. {completedSale.balanceDue?.toLocaleString()}</p>
+                  <p className="text-xs">{completedSale.creditKind === "advance" ? "Balance by" : "Due by"} {completedSale.creditDueDate?.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}</p>
                 </div>
               )}
               {completedSale.change > 0 && (

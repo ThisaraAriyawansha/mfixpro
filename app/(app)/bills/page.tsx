@@ -10,15 +10,16 @@ import { useAuth } from "@/hooks/useAuth";
 import { downloadElementAsPdf, getElementPdfBase64 } from "@/lib/pdf";
 import AccessRestricted from "@/components/ui/AccessRestricted";
 import type { Sale, SalePaymentMethod } from "@/types";
-import { SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, creditBalance, isCreditOverdue, salePaymentSplits } from "@/types";
+import { SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, creditBalance, isCreditOverdue, isAdvanceSale, salePaymentSplits } from "@/types";
 
-type CreditFilter = "all" | "credit" | "outstanding" | "overdue";
-type MethodFilter = "all" | SalePaymentMethod;
+type CreditFilter = "all" | "credit" | "advance" | "outstanding" | "overdue";
+type MethodFilter = "all" | SalePaymentMethod | "advance";
 
 const METHOD_FILTERS: [MethodFilter, string][] = [
   ["all", "All methods"],
   ...SALE_PAYMENT_METHODS.map((m) => [m.value, m.label] as [MethodFilter, string]),
   ["credit", "Credit"],
+  ["advance", "Advance"],
 ];
 
 // Soft, low-contrast tone per payment method — enough to tell methods apart
@@ -29,6 +30,7 @@ const METHOD_TONE: Record<string, { badge: string; dot: string; active: string }
   transfer: { badge: "bg-indigo-50 text-indigo-700 ring-1 ring-inset ring-indigo-200", dot: "bg-indigo-500", active: "bg-indigo-600 text-white border-indigo-600" },
   kokopay: { badge: "bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200", dot: "bg-rose-400", active: "bg-rose-500 text-white border-rose-500" },
   credit: { badge: "bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200", dot: "bg-amber-500", active: "bg-amber-500 text-white border-amber-500" },
+  advance: { badge: "bg-violet-50 text-violet-700 ring-1 ring-inset ring-violet-200", dot: "bg-violet-500", active: "bg-violet-600 text-white border-violet-600" },
 };
 const NEUTRAL_BADGE = "bg-zinc-100 text-zinc-700 ring-1 ring-inset ring-zinc-200";
 
@@ -43,8 +45,9 @@ function MethodBadge({ method, children }: { method: string; children: React.Rea
 // Money a bill brought in through one method: its own payment legs, plus
 // any credit-bill payments received with that method. "credit" means the
 // bill was sold on credit (its full value).
-function saleMethodAmount(s: Sale, m: SalePaymentMethod) {
-  if (m === "credit") return s.isCredit ? s.totalAmount || 0 : 0;
+function saleMethodAmount(s: Sale, m: SalePaymentMethod | "advance") {
+  if (m === "credit") return s.isCredit && !isAdvanceSale(s) ? s.totalAmount || 0 : 0;
+  if (m === "advance") return isAdvanceSale(s) ? s.totalAmount || 0 : 0;
   const direct = s.isCredit ? 0 : salePaymentSplits(s).filter((p) => p.method === m).reduce((t, p) => t + (p.amount || 0), 0);
   const credit = (s.creditPayments || []).filter((p) => p.method === m).reduce((t, p) => t + (p.amount || 0), 0);
   return direct + credit;
@@ -330,7 +333,8 @@ export default function BillsPage() {
   // this so every method's figure stays visible while one method is picked.
   const beforeMethod = source
     .filter((s) =>
-      creditFilter === "credit" ? s.isCredit
+      creditFilter === "credit" ? s.isCredit && !isAdvanceSale(s)
+        : creditFilter === "advance" ? isAdvanceSale(s)
         : creditFilter === "overdue" ? isCreditOverdue(s)
         : true
     )
@@ -363,9 +367,9 @@ export default function BillsPage() {
   const listedActive = filtered.filter((s) => s.status !== "cancelled");
   const beforeMethodActive = beforeMethod.filter((s) => s.status !== "cancelled");
   const methodTotals = METHOD_FILTERS.filter(([k]) => k !== "all").map(([key, label]) => ({
-    key: key as SalePaymentMethod,
-    label: key === "credit" ? "On credit" : label,
-    amount: beforeMethodActive.reduce((t, s) => t + saleMethodAmount(s, key as SalePaymentMethod), 0),
+    key: key as SalePaymentMethod | "advance",
+    label: key === "credit" ? "On credit" : key === "advance" ? "On advance" : label,
+    amount: beforeMethodActive.reduce((t, s) => t + saleMethodAmount(s, key as SalePaymentMethod | "advance"), 0),
   }));
 
   const isToday = fromDate === todayStr() && toDate === todayStr();
@@ -406,7 +410,7 @@ export default function BillsPage() {
             {overdueBills.length > 0 ? <AlertTriangle size={18} className="text-red-600" /> : <Clock size={18} className="text-amber-600" />}
             <div>
               <p className={`text-sm font-medium ${overdueBills.length > 0 ? "text-red-800" : "text-amber-800"}`}>
-                Outstanding credit — {openCredit.length} bill{openCredit.length > 1 ? "s" : ""} unpaid
+                Outstanding balances (credit / advance) — {openCredit.length} bill{openCredit.length > 1 ? "s" : ""} unpaid
                 {overdueBills.length > 0 && <span className="text-red-600"> · {overdueBills.length} overdue</span>}
               </p>
               <p className="text-xs text-zinc-500">Tap to see who owes and when it's due</p>
@@ -487,7 +491,8 @@ export default function BillsPage() {
             {([
               ["all", "All bills"],
               ["credit", "Credit sales"],
-              ["outstanding", `Unpaid credit${openCredit.length ? ` (${openCredit.length})` : ""}`],
+              ["advance", "Advance sales"],
+              ["outstanding", `Unpaid balances${openCredit.length ? ` (${openCredit.length})` : ""}`],
               ["overdue", `Overdue${overdueBills.length ? ` (${overdueBills.length})` : ""}`],
             ] as [CreditFilter, string][]).map(([key, label]) => (
               <button
@@ -497,6 +502,7 @@ export default function BillsPage() {
                   creditFilter === key
                     ? key === "overdue" ? "bg-red-600 text-white border-red-600"
                       : key === "all" ? "bg-black text-white border-black"
+                      : key === "advance" ? "bg-violet-600 text-white border-violet-600"
                       : "bg-amber-500 text-white border-amber-500"
                     : "border-zinc-200 text-zinc-600 hover:border-zinc-400"
                 }`}
@@ -540,7 +546,7 @@ export default function BillsPage() {
           </p>
           <p className="font-poppins font-semibold text-xl text-ink">Rs. {filteredTotal.toLocaleString()}</p>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 mt-3 pt-3 border-t border-zinc-100">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mt-3 pt-3 border-t border-zinc-100">
           {methodTotals.map(({ key, label, amount }) => (
             <button
               key={key}
@@ -583,16 +589,26 @@ export default function BillsPage() {
               paginated.map((sale) => {
                 const overdue = isCreditOverdue(sale);
                 const owing = sale.status !== "cancelled" && creditBalance(sale) > 0;
+                // An advance bill with a balance still to collect is flagged red
+                // so staff never miss it.
+                const advanceOwing = owing && isAdvanceSale(sale);
                 const rowTone = sale.status === "cancelled"
                   ? "opacity-50 hover:bg-zinc-50"
-                  : overdue
-                    ? "bg-red-50 hover:bg-red-100 shadow-[inset_3px_0_0_#dc2626]"
+                  : overdue || advanceOwing
+                    ? "bg-red-50 hover:bg-red-100 shadow-[inset_4px_0_0_#dc2626]"
                     : owing
                       ? "bg-amber-50 hover:bg-amber-100 shadow-[inset_3px_0_0_#f59e0b]"
                       : "hover:bg-zinc-50";
                 return (
                 <tr key={sale.id} className={`transition-colors ${rowTone}`}>
-                  <td className="px-4 py-3 font-medium text-ink">{sale.invoiceNo}</td>
+                  <td className="px-4 py-3 font-medium text-ink">
+                    {sale.invoiceNo}
+                    {advanceOwing && (
+                      <span className="ml-2 inline-flex items-center rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">
+                        Balance pending
+                      </span>
+                    )}
+                  </td>
                   <td className="px-4 py-3 text-zinc-600">{sale.customerName || "Walk-in"}</td>
                   <td className="px-4 py-3 text-zinc-500 text-xs">{formatDate(sale.createdAt)}</td>
                   <td className="px-4 py-3">
@@ -604,10 +620,12 @@ export default function BillsPage() {
                       </div>
                     ) : sale.isCredit ? (
                       <div>
-                        <MethodBadge method="credit"><Clock size={10} /> Credit</MethodBadge>
+                        {isAdvanceSale(sale)
+                          ? <MethodBadge method="advance"><Clock size={10} /> Advance</MethodBadge>
+                          : <MethodBadge method="credit"><Clock size={10} /> Credit</MethodBadge>}
                         {owing && (
-                          <p className={`text-[11px] mt-1 ${overdue ? "text-red-600 font-medium" : "text-amber-700"}`}>
-                            {overdue ? "Overdue since" : "Due"} {formatDay(sale.creditDueDate)}
+                          <p className={`text-[11px] mt-1 ${overdue || advanceOwing ? "text-red-600 font-medium" : "text-amber-700"}`}>
+                            {overdue ? "Overdue since" : isAdvanceSale(sale) ? "Balance by" : "Due"} {formatDay(sale.creditDueDate)}
                           </p>
                         )}
                       </div>
@@ -617,9 +635,12 @@ export default function BillsPage() {
                   </td>
                   <td className="px-4 py-3 font-medium text-ink">
                     Rs. {sale.totalAmount?.toLocaleString()}
+                    {advanceOwing && (
+                      <p className="text-[11px] text-zinc-500">Advance Rs. {(sale.amountPaid || 0).toLocaleString()}</p>
+                    )}
                     {owing && (
-                      <p className={`text-[11px] font-semibold ${overdue ? "text-red-600" : "text-amber-700"}`}>
-                        Rs. {creditBalance(sale).toLocaleString()} due
+                      <p className={`text-[11px] font-semibold ${overdue || advanceOwing ? "text-red-600" : "text-amber-700"}`}>
+                        Rs. {creditBalance(sale).toLocaleString()} {advanceOwing ? "balance" : "due"}
                       </p>
                     )}
                   </td>
@@ -628,6 +649,8 @@ export default function BillsPage() {
                       <span className="badge badge-danger">Cancelled</span>
                     ) : overdue ? (
                       <span className="badge badge-danger">overdue</span>
+                    ) : advanceOwing ? (
+                      <span className="badge bg-red-100 text-red-700">balance due</span>
                     ) : sale.isCredit && sale.paymentStatus !== "paid" ? (
                       <span className="badge bg-amber-100 text-amber-800">{sale.paymentStatus === "partial" ? "part paid" : "unpaid"}</span>
                     ) : (
@@ -711,7 +734,7 @@ export default function BillsPage() {
                   <input className="nexora-input text-sm" placeholder="Customer email" value={billEditForm.customerEmail} onChange={(e) => setBillEditForm({ ...billEditForm, customerEmail: e.target.value })} />
                   {viewSale?.isCredit ? (
                     <div className="nexora-input text-sm bg-zinc-100 text-zinc-500 flex items-center">
-                      Credit sale — use Record payment to settle
+                      {isAdvanceSale(viewSale) ? "Advance sale" : "Credit sale"} — use Record payment to settle
                     </div>
                   ) : (viewSale as any)?.payments?.length > 0 ? (
                     <div className="nexora-input text-sm bg-zinc-100 text-zinc-500 flex items-center">
@@ -793,10 +816,10 @@ export default function BillsPage() {
                     <div>
                       <p className={`text-sm font-semibold flex items-center gap-1.5 ${overdue ? "text-red-700" : balance > 0 ? "text-amber-800" : "text-green-700"}`}>
                         {overdue ? <AlertTriangle size={14} /> : <Clock size={14} />}
-                        {balance > 0 ? (overdue ? "Credit sale — OVERDUE" : "Credit sale — payment pending") : "Credit sale — fully settled"}
+                        {(() => { const k = isAdvanceSale(viewSale) ? "Advance sale" : "Credit sale"; return balance > 0 ? (overdue ? `${k} — OVERDUE` : `${k} — balance pending`) : `${k} — fully settled`; })()}
                       </p>
                       <p className="text-xs text-zinc-600 mt-0.5">
-                        Due {formatDay(viewSale.creditDueDate)}
+                        {isAdvanceSale(viewSale) ? "Balance by" : "Due"} {formatDay(viewSale.creditDueDate)}
                         {viewSale.settledAt && ` · Settled ${formatDay(viewSale.settledAt)}`}
                       </p>
                     </div>

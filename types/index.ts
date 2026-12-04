@@ -217,6 +217,7 @@ export const CREDIT_SETTLE_METHODS: { value: SalePaymentMethod; label: string }[
 export const SALE_PAYMENT_METHOD_LABEL: Record<string, string> = {
   ...Object.fromEntries(SALE_PAYMENT_METHODS.map((m) => [m.value, m.label])),
   credit: "Credit",
+  advance: "Advance",
 };
 
 // One payment received against a credit bill — the advance at the POS, or a
@@ -230,6 +231,19 @@ export interface CreditPayment {
   shiftId?: string | null;
   shiftNo?: string;
   note?: string;
+}
+
+// A balance-owing bill is either a "credit" sale (goods now, pay later) or an
+// "advance" sale (customer pays a deposit now, the balance later). Both use the
+// same isCredit / creditPayments ledger — only the wording and rules differ.
+export type BalanceSaleKind = "credit" | "advance";
+
+export function isAdvanceSale(sale: { isCredit?: boolean; creditKind?: BalanceSaleKind } | null | undefined) {
+  return !!sale?.isCredit && sale.creditKind === "advance";
+}
+
+export function balanceSaleLabel(sale: { isCredit?: boolean; creditKind?: BalanceSaleKind } | null | undefined) {
+  return isAdvanceSale(sale) ? "Advance" : "Credit";
 }
 
 // Credit bills: what's still owed, and whether the due date has passed.
@@ -306,6 +320,7 @@ export interface Sale {
   // amountPaid + balanceDue always sum to totalAmount; paymentStatus moves
   // pending → partial → paid as creditPayments come in.
   isCredit?: boolean;
+  creditKind?: BalanceSaleKind;
   creditDueDate?: any;
   amountPaid?: number;
   balanceDue?: number;

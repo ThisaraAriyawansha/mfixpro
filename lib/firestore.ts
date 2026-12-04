@@ -642,6 +642,7 @@ export interface SaleData {
   cardChargeAmount?: number;
   paymentStatus: "paid" | "partial" | "pending";
   isCredit?: boolean;
+  creditKind?: "credit" | "advance";
   creditDueDate?: Date;
   amountPaid?: number;
   balanceDue?: number;
@@ -845,10 +846,13 @@ export async function createSale(data: SaleData) {
 
   if (data.isCredit) {
     const paid = (data.creditPayments || []).reduce((s, p) => s + (p.amount || 0), 0);
-    if (!data.creditDueDate) throw new Error("A credit sale needs a due date.");
-    if (paid < 0 || paid >= data.totalAmount) throw new Error("Advance must be less than the bill total for a credit sale.");
+    const isAdvance = data.creditKind === "advance";
+    if (!data.creditDueDate) throw new Error(isAdvance ? "An advance sale needs a balance date." : "A credit sale needs a due date.");
+    if (isAdvance && !(paid > 0)) throw new Error("Enter the advance amount the customer is paying now.");
+    if (paid < 0 || paid >= data.totalAmount) throw new Error(`Advance must be less than the bill total for ${isAdvance ? "an advance" : "a credit"} sale.`);
     data = {
       ...data,
+      creditKind: isAdvance ? "advance" : "credit",
       paymentMethod: "credit",
       payments: undefined,
       amountPaid: paid,
@@ -1553,7 +1557,7 @@ export async function recordCreditPayment(
     if (!snap.exists()) throw new Error("Bill not found");
     const sale = snap.data() as any;
     if (sale.status === "cancelled") throw new Error("This bill has been reversed.");
-    if (!sale.isCredit) throw new Error("This is not a credit bill.");
+    if (!sale.isCredit) throw new Error("This bill has no balance to pay.");
 
     const shiftRef = shift ? doc(db, "shifts", shift.id) : null;
     const shiftSnap = shiftRef ? await tx.get(shiftRef) : null;
@@ -1596,7 +1600,7 @@ export async function recordCreditPayment(
       docId: saleId,
       label: sale.invoiceNo,
       changes: [
-        { field: "creditPayment", before: null, after: `Rs. ${amount.toLocaleString()} (${payment.method})` },
+        { field: sale.creditKind === "advance" ? "balancePayment" : "creditPayment", before: null, after: `Rs. ${amount.toLocaleString()} (${payment.method})` },
         { field: "balanceDue", before: balanceBefore, after: balanceAfter },
       ],
       performedBy: receivedBy,

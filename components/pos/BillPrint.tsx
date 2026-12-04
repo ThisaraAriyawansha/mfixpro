@@ -40,7 +40,9 @@ export default function BillPrint({ sale }: BillPrintProps) {
           </div>
         </div>
         <div style={{ textAlign: "right" }}>
-          <div style={{ fontSize: "8pt", color: "#555", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: "2px" }}>Invoice</div>
+          <div style={{ fontSize: "8pt", color: "#555", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: "2px" }}>
+            {sale.isCredit && sale.creditKind === "advance" ? "Invoice · Advance Payment" : "Invoice"}
+          </div>
           <div style={{ fontSize: "14pt", fontFamily: "'Poppins', sans-serif", fontWeight: "400" }}>{sale.invoiceNo}</div>
           <div style={{ fontSize: "7.5pt", color: "#666", marginTop: "3px" }}>{dateStr}</div>
           <div style={{ fontSize: "7.5pt", color: "#666" }}>{timeStr}</div>
@@ -68,7 +70,9 @@ export default function BillPrint({ sale }: BillPrintProps) {
               {sale.payments.map((p: any) => `${SALE_PAYMENT_METHOD_LABEL[p.method] || p.method}: Rs. ${p.amount?.toLocaleString()}`).join("  ·  ")}
             </div>
           ) : (
-            <div style={{ fontSize: "8.5pt", color: "#555" }}>Payment: {SALE_PAYMENT_METHOD_LABEL[sale.paymentMethod] || sale.paymentMethod}</div>
+            <div style={{ fontSize: "8.5pt", color: "#555" }}>
+              Payment: {sale.isCredit && sale.creditKind === "advance" ? "Advance" : SALE_PAYMENT_METHOD_LABEL[sale.paymentMethod] || sale.paymentMethod}
+            </div>
           )}
         </div>
       </div>
@@ -163,21 +167,43 @@ export default function BillPrint({ sale }: BillPrintProps) {
             <span>Rs. {sale.totalAmount?.toLocaleString()}</span>
           </div>
           {sale.isCredit && (() => {
-            const due = sale.creditDueDate?.toDate ? sale.creditDueDate.toDate() : sale.creditDueDate ? new Date(sale.creditDueDate) : null;
+            const toDate = (v: any) => (v?.toDate ? v.toDate() : v ? new Date(v) : null);
+            const fmt = (d: Date | null) => d ? d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "";
+            const due = toDate(sale.creditDueDate);
             const balance = sale.balanceDue ?? Math.max(0, (sale.totalAmount || 0) - (sale.amountPaid || 0));
+            const isAdvance = sale.creditKind === "advance";
+            const payments: any[] = sale.creditPayments || [];
             return (
               <>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.5mm 0", color: "#555", marginTop: "2mm" }}>
-                  <span>Paid</span>
-                  <span>Rs. {(sale.amountPaid || 0).toLocaleString()}</span>
-                </div>
+                {payments.length > 0 ? (
+                  payments.map((p, i) => (
+                    <div key={i} style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.2mm 0", color: "#555", marginTop: i === 0 ? "2mm" : 0 }}>
+                      <span>
+                        {i === 0 && isAdvance ? "Advance Paid" : i === 0 ? "Paid" : "Balance Payment"}
+                        <span style={{ fontSize: "7.5pt", color: "#888" }}> ({fmt(toDate(p.paidAt))} · {SALE_PAYMENT_METHOD_LABEL[p.method] || p.method})</span>
+                      </span>
+                      <span>Rs. {(p.amount || 0).toLocaleString()}</span>
+                    </div>
+                  ))
+                ) : (
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.5mm 0", color: "#555", marginTop: "2mm" }}>
+                    <span>Paid</span>
+                    <span>Rs. {(sale.amountPaid || 0).toLocaleString()}</span>
+                  </div>
+                )}
+                {payments.length > 1 && (
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.2mm 0", color: "#000", fontWeight: "600", borderTop: "0.5pt dashed #ccc" }}>
+                    <span>Total Paid</span>
+                    <span>Rs. {(sale.amountPaid || 0).toLocaleString()}</span>
+                  </div>
+                )}
                 <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10pt", padding: "1.5mm 0", fontWeight: "700", color: balance > 0 ? "#b45309" : "#15803d" }}>
-                  <span>{balance > 0 ? "Balance Due" : "Fully Settled"}</span>
+                  <span>{balance > 0 ? (isAdvance ? "Balance to Pay" : "Balance Due") : "Fully Settled"}</span>
                   <span>Rs. {balance.toLocaleString()}</span>
                 </div>
                 {balance > 0 && due && (
                   <div style={{ fontSize: "8.5pt", color: "#b45309", textAlign: "right" }}>
-                    Credit — due by {due.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}
+                    {isAdvance ? "Balance payable by" : "Credit — due by"} {fmt(due)}
                   </div>
                 )}
               </>
