@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState, useRef } from "react";
-import { getSale, getSales, getSalesStats, cancelSale, adminUpdateSale, adminRenumberSale, parseInvoiceNo, recordCreditPayment, getOpenCreditSales, getCurrentOpenShift } from "@/lib/firestore";
+import { getSale, getSales, getSalesStats, cancelSale, adminUpdateSale, adminRenumberSale, parseInvoiceNo, recordCreditPayment, getOpenCreditSales, getCurrentOpenShift, getSaleItemsForSales } from "@/lib/firestore";
 import { Search, Printer, Eye, X, Ban, Download, Mail, Pencil, Clock, AlertTriangle } from "lucide-react";
 import BillPrint from "@/components/pos/BillPrint";
 import { useReactToPrint } from "react-to-print";
@@ -183,6 +183,9 @@ export default function BillsPage() {
   };
 
   const canEditBills = can("bills.edit");
+  // Cost / profit on the bill view and Bills summary — its own permission,
+  // Admin / Super Admin by default, grantable per user from Settings > Team.
+  const canViewCost = can("bills.viewProfit");
   const canCancelBills = can("bills.cancel");
 
   const loadSales = () => {
@@ -214,6 +217,25 @@ export default function BillsPage() {
   useEffect(() => {
     setPage(1);
   }, [search, fromDate, toDate, creditFilter, methodFilter]);
+
+  // Product cost per loaded bill, for the Cost / Profit summary. Re-fetched
+  // whenever the bill lists reload (date change, edit, payment, reversal) so
+  // edited bills never show a stale cost.
+  const [itemCostBySale, setItemCostBySale] = useState<Record<string, number>>({});
+  useEffect(() => {
+    if (!canViewCost) return;
+    const ids = Array.from(new Set([...sales, ...openCredit].filter((s) => s.status !== "cancelled").map((s) => s.id)));
+    let cancelled = false;
+    getSaleItemsForSales(ids)
+      .then((items) => {
+        if (cancelled) return;
+        const map: Record<string, number> = Object.fromEntries(ids.map((id) => [id, 0]));
+        for (const it of items as any[]) map[it.saleId] += (Number(it.costPrice) || 0) * (Number(it.qty) || 0);
+        setItemCostBySale(map);
+      })
+      .catch((err) => console.error("Failed to load bill costs:", err));
+    return () => { cancelled = true; };
+  }, [sales, openCredit, canViewCost]);
 
   const openSale = async (id: string) => {
     const full = await getSale(id);
@@ -351,6 +373,18 @@ export default function BillsPage() {
       const db = b.creditDueDate?.toDate ? b.creditDueDate.toDate().getTime() : 0;
       return da - db;
     });
+  // Cost / profit for the listed bills (cost-permitted users only). Product
+  // cost lives in each sale's saleItems, so those are fetched for the loaded
+  // bills and cached by sale id; paid service cost comes off the sale doc.
+  const saleCost = (s: Sale) =>
+    (itemCostBySale[s.id] || 0) +
+    ((s as any).services || []).reduce((t: number, sv: any) => t + (sv.chargeType === "free" ? 0 : Number(sv.costPrice) || 0), 0);
+  const listedCost = filtered.filter((s) => s.status !== "cancelled").reduce((t, s) => t + saleCost(s), 0);
+  const listedRevenue = filtered.filter((s) => s.status !== "cancelled").reduce((t, s) => t + (s.totalAmount || 0), 0);
+  const listedProfit = listedRevenue - listedCost;
+  const listedMargin = listedRevenue > 0 ? (listedProfit / listedRevenue) * 100 : 0;
+  const costPending = filtered.some((s) => s.status !== "cancelled" && !(s.id in itemCostBySale));
+
   const outstandingTotal = openCredit.reduce((sum, s) => sum + creditBalance(s), 0);
   const overdueBills = openCredit.filter((s) => isCreditOverdue(s));
 
@@ -544,7 +578,25 @@ export default function BillsPage() {
             </span>
             {" · "}{rangeLabel}{" · "}{listedActive.length} bills
           </p>
-          <p className="font-poppins font-semibold text-xl text-ink">Rs. {filteredTotal.toLocaleString()}</p>
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
+            {canViewCost && (
+              <>
+                <div className="text-right">
+                  <p className="text-[11px] uppercase tracking-wider text-zinc-500">Cost</p>
+                  <p className="text-sm font-semibold text-zinc-700">{costPending ? "…" : `Rs. ${listedCost.toLocaleString()}`}</p>
+                </div>
+                <div className="text-right">
+                  <p className="text-[11px] uppercase tracking-wider text-zinc-500">
+                    Profit{!costPending && listedRevenue > 0 && <span className="normal-case tracking-normal"> · {listedMargin.toFixed(1)}%</span>}
+                  </p>
+                  <p className={`text-sm font-semibold ${costPending ? "text-zinc-400" : listedProfit < 0 ? "text-red-600" : "text-green-600"}`}>
+                    {costPending ? "…" : `Rs. ${listedProfit.toLocaleString()}`}
+                  </p>
+                </div>
+              </>
+            )}
+            <p className="font-poppins font-semibold text-xl text-ink">Rs. {filteredTotal.toLocaleString()}</p>
+          </div>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mt-3 pt-3 border-t border-zinc-100">
           {methodTotals.map(({ key, label, amount }) => (
@@ -939,13 +991,15 @@ export default function BillsPage() {
 
               {/* Items */}
               <div className="overflow-x-auto">
-              <table className="w-full text-sm mb-4 min-w-[480px]">
+              <table className={`w-full text-sm mb-4 ${canViewCost ? "min-w-[640px]" : "min-w-[480px]"}`}>
                 <thead>
                   <tr className="border-b border-zinc-100">
                     <th className="text-left py-2 text-xs text-zinc-500 font-medium">Item</th>
                     <th className="text-center py-2 text-xs text-zinc-500 font-medium">Qty</th>
                     <th className="text-right py-2 text-xs text-zinc-500 font-medium">Price</th>
                     <th className="text-right py-2 text-xs text-zinc-500 font-medium">Total</th>
+                    {canViewCost && <th className="text-right py-2 pl-3 text-xs text-zinc-500 font-medium">Cost</th>}
+                    {canViewCost && <th className="text-right py-2 pl-3 text-xs text-zinc-500 font-medium">Profit</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-50">
@@ -966,6 +1020,16 @@ export default function BillsPage() {
                       <td className="py-2.5 text-center">{item.qty}</td>
                       <td className="py-2.5 text-right">Rs. {item.unitPrice?.toLocaleString()}</td>
                       <td className="py-2.5 text-right font-medium">Rs. {item.lineTotal?.toLocaleString()}</td>
+                      {canViewCost && (() => {
+                        const cost = (Number(item.costPrice) || 0) * (Number(item.qty) || 0);
+                        const profit = (Number(item.lineTotal) || 0) - cost;
+                        return (
+                          <>
+                            <td className="py-2.5 pl-3 text-right text-zinc-500">Rs. {cost.toLocaleString()}</td>
+                            <td className={`py-2.5 pl-3 text-right font-medium ${profit < 0 ? "text-red-600" : "text-green-600"}`}>Rs. {profit.toLocaleString()}</td>
+                          </>
+                        );
+                      })()}
                     </tr>
                     );
                   })}
@@ -994,6 +1058,18 @@ export default function BillsPage() {
                       <td className={`py-2.5 text-right font-medium ${s.chargeType === "free" ? "text-green-600" : ""}`}>
                         {s.chargeType === "free" ? "Free" : `Rs. ${Number(s.price).toLocaleString()}`}
                       </td>
+                      {canViewCost && (() => {
+                        // Free services carry no cost in the profit reports.
+                        const paid = s.chargeType !== "free";
+                        const cost = paid ? Number(s.costPrice) || 0 : 0;
+                        const profit = paid ? (Number(s.price) || 0) - cost : 0;
+                        return (
+                          <>
+                            <td className="py-2.5 pl-3 text-right text-zinc-500">{paid ? `Rs. ${cost.toLocaleString()}` : "—"}</td>
+                            <td className={`py-2.5 pl-3 text-right font-medium ${profit < 0 ? "text-red-600" : "text-green-600"}`}>{paid ? `Rs. ${profit.toLocaleString()}` : "—"}</td>
+                          </>
+                        );
+                      })()}
                     </tr>
                     );
                   })}
@@ -1020,6 +1096,28 @@ export default function BillsPage() {
                 <div className="flex justify-between font-prata text-lg border-t border-zinc-100 pt-2 mt-2">
                   <span>Total</span><span>Rs. {viewSale.totalAmount?.toLocaleString()}</span>
                 </div>
+                {canViewCost && (() => {
+                  // Matches the Dashboard: profit = bill total − (item FIFO cost + paid service cost),
+                  // so discounts and redeemed points come out of the profit too.
+                  const itemsCost = (viewSale.items || []).reduce((t: number, it: any) => t + (Number(it.costPrice) || 0) * (Number(it.qty) || 0), 0);
+                  const servicesCost = ((viewSale as any).services || []).reduce((t: number, s: any) => t + (s.chargeType === "free" ? 0 : Number(s.costPrice) || 0), 0);
+                  const totalCost = itemsCost + servicesCost;
+                  const total = Number(viewSale.totalAmount) || 0;
+                  const profit = total - totalCost;
+                  const margin = total > 0 ? (profit / total) * 100 : 0;
+                  return (
+                    <div className="mt-3 rounded-lg border border-zinc-100 bg-zinc-50 px-4 py-3 space-y-1.5">
+                      <p className="text-[11px] text-zinc-400 uppercase tracking-wider">Staff only — not on the customer&apos;s bill</p>
+                      <div className="flex justify-between text-sm text-zinc-600">
+                        <span>Total Cost</span><span>Rs. {totalCost.toLocaleString()}</span>
+                      </div>
+                      <div className={`flex justify-between text-sm font-semibold ${profit < 0 ? "text-red-600" : "text-green-600"}`}>
+                        <span>Profit{total > 0 && <span className="font-normal text-zinc-500"> ({margin.toFixed(1)}% margin)</span>}</span>
+                        <span>Rs. {profit.toLocaleString()}</span>
+                      </div>
+                    </div>
+                  );
+                })()}
                 {saleChargeAmount(viewSale) > 0 && (
                   <p className="text-xs text-zinc-400 pt-1">
                     Staff note: item prices above already include a {saleChargePercent(viewSale)}% {viewSale.kokoPayChargePercent ? "KokoPay" : "Card"} surcharge{viewSale.cardChargePercent && viewSale.payments && viewSale.payments.length > 1 ? " on the card portion" : ""} (Rs. {saleChargeAmount(viewSale).toLocaleString()}) — not a separate charge on the customer's bill.

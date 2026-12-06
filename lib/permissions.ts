@@ -46,6 +46,7 @@ export type PermissionKey =
   | "bills.view"
   | "bills.cancel"
   | "bills.edit"
+  | "bills.viewProfit"
   | "finance.view"
   | "finance.reviewShift"
   | "finance.addExpense"
@@ -162,6 +163,11 @@ export const PERMISSION_CATALOG: PermissionDef[] = [
   { key: "bills.view", label: "View Bills", module: "Bills", ruleEnforced: false },
   { key: "bills.cancel", label: "Reverse / cancel a sale", module: "Bills", ruleEnforced: true },
   { key: "bills.edit", label: "Edit bill details", module: "Bills", ruleEnforced: false },
+  // UI-only: shows per-line cost/profit in the bill view and the Cost /
+  // Profit totals on the Bills summary. Not a `.view` suffix, so it defaults
+  // false for every non-Admin role — Admin/Super Admin get it, others only
+  // if granted from Settings > Team.
+  { key: "bills.viewProfit", label: "View bill cost & profit", module: "Bills", ruleEnforced: false },
 
   { key: "finance.view", label: "View Finance page", module: "Finance", ruleEnforced: false },
   { key: "finance.reviewShift", label: "Review a closed shift", module: "Finance", ruleEnforced: true },

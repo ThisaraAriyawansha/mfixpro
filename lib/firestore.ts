@@ -1618,6 +1618,15 @@ export async function getOpenCreditSales() {
     .filter((s) => s.status !== "cancelled" && (s.balanceDue ?? 0) > 0);
 }
 
+// Every credit / advance bill, settled or not — Finance needs the payments
+// received in a date range even when the bill itself is older than the range.
+export async function getCreditSales() {
+  const snap = await getDocs(query(collection(db, "sales"), where("isCredit", "==", true)));
+  return snap.docs
+    .map((d) => ({ id: d.id, ...d.data() }) as any)
+    .filter((s) => s.status !== "cancelled");
+}
+
 // ─── QUOTATIONS ───────────────────────────────────────────────────────────────
 // Quotations are informational only — unlike sales they never touch stock,
 // so creation/update is plain document writes instead of stock-aware transactions.

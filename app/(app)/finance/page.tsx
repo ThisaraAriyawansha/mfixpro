@@ -4,9 +4,9 @@ import { useAuth } from "@/hooks/useAuth";
 import {
   getShifts, getSalesByShift, reviewShift, adminCloseShift,
   getSales, getSaleItemsForSales, getSuppliers, getExpenses, addExpense, deleteExpense,
-  getExpenseCategories, addExpenseCategory, deleteExpenseCategory,
+  getExpenseCategories, addExpenseCategory, deleteExpenseCategory, getCreditSales, getJobs,
 } from "@/lib/firestore";
-import { ExpenseCategory, SALE_PAYMENT_METHOD_LABEL, salePaymentSplits } from "@/types";
+import { ExpenseCategory, SALE_PAYMENT_METHOD_LABEL, salePaymentSplits, creditBalance } from "@/types";
 import { Search, Download, Wallet, X, TrendingUp, Receipt, Plus, Trash2, AlertTriangle, Settings2 } from "lucide-react";
 import Pagination from "@/components/ui/Pagination";
 import { rowsToCSV, downloadCSV } from "@/lib/csv";
@@ -65,6 +65,54 @@ const daysOpen = (openedAt: any) => {
   return Math.floor((Date.now() - opened.getTime()) / (24 * 60 * 60 * 1000));
 };
 
+// ─── Money helpers ───────────────────────────────────────────────────────
+const toJsDate = (ts: any): Date | null => (!ts ? null : ts.toDate ? ts.toDate() : new Date(ts));
+
+const rangeBounds = (fromStr: string, toStr: string) => ({
+  from: fromStr ? new Date(`${fromStr}T00:00:00`) : undefined,
+  to: toStr ? new Date(`${toStr}T23:59:59.999`) : undefined,
+});
+
+const inRange = (d: Date | null, from?: Date, to?: Date) =>
+  !!d && (!from || d >= from) && (!to || d <= to);
+
+// The "Less: advance paid" line jobBillableServices() adds to a job's bill.
+// That advance was taken at intake, so it is income the bill total leaves out.
+const isJobAdvanceLine = (sv: any) =>
+  (Number(sv?.price) || 0) < 0 && (String(sv?.id || "").endsWith("-advance") || /^less: advance/i.test(sv?.name || ""));
+
+const COLLECTED_LABEL: Record<string, string> = { ...SALE_PAYMENT_METHOD_LABEL, jobAdvance: "Job advance (intake)" };
+
+type MoneyIn = { when: Date; method: string; amount: number };
+
+// Money actually received, dated by when it came in:
+//  • a normal bill — its payment split, on the sale date
+//  • a credit / advance bill — each payment against it, on its paidAt date
+//    (counted even when the bill itself is older than the range)
+//  • a repair job's intake advance — on the job's received date
+function collectedMoney(sales: any[], creditSales: any[], jobs: any[], from?: Date, to?: Date): MoneyIn[] {
+  const out: MoneyIn[] = [];
+  for (const s of sales) {
+    if (s.status === "cancelled" || s.isCredit) continue;
+    const when = toJsDate(s.createdAt);
+    if (!when) continue;
+    for (const sp of salePaymentSplits(s)) out.push({ when, method: sp.method || "other", amount: Number(sp.amount) || 0 });
+  }
+  for (const s of creditSales) {
+    if (s.status === "cancelled") continue;
+    for (const p of s.creditPayments || []) {
+      const when = toJsDate(p.paidAt);
+      if (inRange(when, from, to)) out.push({ when: when!, method: p.method || "other", amount: Number(p.amount) || 0 });
+    }
+  }
+  for (const j of jobs) {
+    const amount = Number(j.advancePaid) || 0;
+    const when = toJsDate(j.createdAt);
+    if (amount > 0 && inRange(when, from, to)) out.push({ when: when!, method: "jobAdvance", amount });
+  }
+  return out;
+}
+
 export default function FinancePage() {
   const { user, userDisplayName, userRole, can } = useAuth();
   const canView = can("finance.view");
@@ -86,47 +134,89 @@ export default function FinancePage() {
   const [ovSaleItems, setOvSaleItems] = useState<any[]>([]);
   const [ovExpenses, setOvExpenses] = useState<any[]>([]);
   const [ovSuppliers, setOvSuppliers] = useState<any[]>([]);
+  const [ovCreditSales, setOvCreditSales] = useState<any[]>([]);
+  const [ovJobs, setOvJobs] = useState<any[]>([]);
 
   useEffect(() => {
     if (!canView) { setOvLoading(false); return; }
     setOvLoading(true);
-    const from = ovFromDate ? new Date(`${ovFromDate}T00:00:00`) : undefined;
-    const to = ovToDate ? new Date(`${ovToDate}T23:59:59.999`) : undefined;
+    const { from, to } = rangeBounds(ovFromDate, ovToDate);
     Promise.all([
       getSales({ fromDate: from, toDate: to }),
       getExpenses({ fromDate: from, toDate: to }),
       getSuppliers(),
-    ]).then(async ([sales, exp, suppliers]) => {
+      getCreditSales(),
+      getJobs({ fromDate: from, toDate: to }).catch(() => []),
+    ]).then(async ([sales, exp, suppliers, creditSales, jobs]) => {
       const activeSales = (sales as any[]).filter((s) => s.status !== "cancelled");
       const items = await getSaleItemsForSales(activeSales.map((s) => s.id));
       setOvSales(activeSales);
       setOvSaleItems(items);
       setOvExpenses(exp as any[]);
       setOvSuppliers(suppliers as any[]);
+      setOvCreditSales(creditSales as any[]);
+      setOvJobs(jobs as any[]);
       setOvLoading(false);
     });
   }, [canView, ovFromDate, ovToDate]);
 
-  const revenue = ovSales.reduce((s, x) => s + (x.totalAmount || 0), 0);
-  const cogs = ovSaleItems.reduce((s, it) => s + (it.costPrice || 0) * (it.qty || 0), 0);
+  // Revenue split into Products / Quick services / Repair jobs, each with its
+  // cost. A job bill's total has the intake advance deducted, so that advance
+  // is added back — revenue is the job's full value, not just the balance.
+  const ov = (() => {
+    let products = 0, productsCost = 0;
+    for (const it of ovSaleItems) {
+      products += Number(it.lineTotal) || 0;
+      productsCost += (Number(it.costPrice) || 0) * (Number(it.qty) || 0);
+    }
+    let services = 0, servicesCost = 0, jobs = 0, jobsCost = 0, jobAdvancesBilled = 0, billed = 0;
+    for (const s of ovSales) {
+      billed += Number(s.totalAmount) || 0;
+      for (const sv of s.services || []) {
+        if (sv.chargeType !== "paid") continue;
+        const price = Number(sv.price) || 0;
+        const cost = Number(sv.costPrice) || 0;
+        if (isJobAdvanceLine(sv)) jobAdvancesBilled += -price;
+        else if (sv.serviceId) { services += price; servicesCost += cost; }
+        else { jobs += price; jobsCost += cost; }
+      }
+    }
+    const revenue = billed + jobAdvancesBilled;
+    // Bill-level discounts, redeemed points and tax — whatever the line
+    // totals don't explain — so the breakdown always adds up to revenue.
+    const adjustments = revenue - (products + services + jobs);
+    const cogs = productsCost + servicesCost + jobsCost;
+    return { products, productsCost, services, servicesCost, jobs, jobsCost, jobAdvancesBilled, billed, revenue, adjustments, cogs };
+  })();
+
+  const revenue = ov.revenue;
+  const cogs = ov.cogs;
   const grossProfit = revenue - cogs;
   const totalExpenses = ovExpenses.reduce((s, e) => s + (e.amount || 0), 0);
   const netProfit = grossProfit - totalExpenses;
   const margin = revenue > 0 ? (grossProfit / revenue) * 100 : 0;
 
+  const ovCollected = (() => {
+    const { from, to } = rangeBounds(ovFromDate, ovToDate);
+    return collectedMoney(ovSales, ovCreditSales, ovJobs, from, to);
+  })();
+  const totalCollected = ovCollected.reduce((s, m) => s + m.amount, 0);
+  // Still owed on the credit / advance bills raised in this range.
+  const creditOutstanding = ovSales.reduce((s, x) => s + creditBalance(x), 0);
+
   const paymentBreakdown = (() => {
     const byMethod = new Map<string, number>();
-    for (const s of ovSales) {
-      for (const split of salePaymentSplits(s)) {
-        const m = split.method || "other";
-        byMethod.set(m, (byMethod.get(m) || 0) + (split.amount || 0));
-      }
-    }
-    const total = Array.from(byMethod.values()).reduce((a, b) => a + b, 0);
+    for (const m of ovCollected) byMethod.set(m.method, (byMethod.get(m.method) || 0) + m.amount);
     return Array.from(byMethod.entries())
-      .map(([method, amount]) => ({ method, amount, pct: total > 0 ? (amount / total) * 100 : 0 }))
+      .map(([method, amount]) => ({ method, amount, pct: totalCollected > 0 ? (amount / totalCollected) * 100 : 0 }))
       .sort((a, b) => b.amount - a.amount);
   })();
+
+  const revenueRows = [
+    { label: "Products", revenue: ov.products, cost: ov.productsCost },
+    { label: "Services", revenue: ov.services, cost: ov.servicesCost },
+    { label: "Repair jobs", revenue: ov.jobs, cost: ov.jobsCost },
+  ];
 
   const cashierBreakdown = (() => {
     const byCashier = new Map<string, { name: string; revenue: number; count: number }>();
@@ -152,17 +242,28 @@ export default function FinancePage() {
     { label: "Expenses", value: `Rs. ${totalExpenses.toLocaleString()}`, icon: Receipt },
     { label: "Net Profit", value: `Rs. ${netProfit.toLocaleString()}`, icon: Wallet },
     { label: "Margin", value: `${margin.toFixed(1)}%`, icon: TrendingUp },
+    { label: "Collected", value: `Rs. ${totalCollected.toLocaleString()}`, icon: Wallet },
+    { label: "Credit Owed", value: `Rs. ${creditOutstanding.toLocaleString()}`, icon: Receipt },
   ];
 
   const handleExportOverview = () => {
     const rows = [{
       "Date Range": `${ovFromDate} to ${ovToDate}`,
+      "Products Revenue": ov.products,
+      "Products Cost": ov.productsCost,
+      "Services Revenue": ov.services,
+      "Services Cost": ov.servicesCost,
+      "Repair Jobs Revenue": ov.jobs,
+      "Repair Jobs Cost": ov.jobsCost,
+      "Discounts & Adjustments": ov.adjustments,
       Revenue: revenue,
       COGS: cogs,
       "Gross Profit": grossProfit,
       Expenses: totalExpenses,
       "Net Profit": netProfit,
       "Margin %": margin.toFixed(1),
+      Collected: totalCollected,
+      "Credit Owed": creditOutstanding,
     }];
     downloadCSV(`finance-overview-${ovFromDate}_to_${ovToDate}.csv`, rowsToCSV(rows));
   };
@@ -177,6 +278,8 @@ export default function FinancePage() {
   const [dbLoading, setDbLoading] = useState(true);
   const [dbSales, setDbSales] = useState<any[]>([]);
   const [dbExpenses, setDbExpenses] = useState<any[]>([]);
+  const [dbCreditSales, setDbCreditSales] = useState<any[]>([]);
+  const [dbJobs, setDbJobs] = useState<any[]>([]);
   const [openingBalance, setOpeningBalance] = useState(0);
 
   useEffect(() => {
@@ -193,14 +296,17 @@ export default function FinancePage() {
   useEffect(() => {
     if (!canView || tab !== "daily") return;
     setDbLoading(true);
-    const from = dbFromDate ? new Date(`${dbFromDate}T00:00:00`) : undefined;
-    const to = dbToDate ? new Date(`${dbToDate}T23:59:59.999`) : undefined;
+    const { from, to } = rangeBounds(dbFromDate, dbToDate);
     Promise.all([
       getSales({ fromDate: from, toDate: to }),
       getExpenses({ fromDate: from, toDate: to }),
-    ]).then(([sales, exp]) => {
+      getCreditSales(),
+      getJobs({ fromDate: from, toDate: to }).catch(() => []),
+    ]).then(([sales, exp, creditSales, jobs]) => {
       setDbSales((sales as any[]).filter((s) => s.status !== "cancelled"));
       setDbExpenses(exp as any[]);
+      setDbCreditSales(creditSales as any[]);
+      setDbJobs(jobs as any[]);
       setDbLoading(false);
     });
   }, [canView, tab, dbFromDate, dbToDate]);
@@ -210,13 +316,15 @@ export default function FinancePage() {
     return d.toLocaleDateString("en-CA");
   };
 
+  // Income = money actually collected that day (see collectedMoney): an
+  // unpaid credit bill adds nothing until a payment against it comes in.
   const dailyRows = (() => {
     const byDay = new Map<string, { income: number; expenses: number }>();
-    for (const s of dbSales) {
-      if (!s.createdAt) continue;
-      const key = dayKey(s.createdAt);
+    const { from, to } = rangeBounds(dbFromDate, dbToDate);
+    for (const m of collectedMoney(dbSales, dbCreditSales, dbJobs, from, to)) {
+      const key = dayKey(m.when);
       const entry = byDay.get(key) || { income: 0, expenses: 0 };
-      entry.income += s.totalAmount || 0;
+      entry.income += m.amount;
       byDay.set(key, entry);
     }
     for (const e of dbExpenses) {
@@ -248,7 +356,7 @@ export default function FinancePage() {
   const handleExportDailyBalance = () => {
     const rows = dailyRows.map((r) => ({
       Date: r.date,
-      Income: r.income,
+      Collected: r.income,
       Expenses: r.expenses,
       Net: r.net,
       "Closing Balance": r.closingBalance,
@@ -653,7 +761,7 @@ export default function FinancePage() {
             </button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 sm:gap-4 mb-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 mb-4">
             {kpiCards.map((card) => {
               const Icon = card.icon;
               return (
@@ -668,23 +776,87 @@ export default function FinancePage() {
             })}
           </div>
           <p className="text-xs text-zinc-400 mb-8">
-            Net Profit = Gross Profit − Expenses logged here. Supplier payments aren't subtracted again — they fund inventory
-            purchases already priced into Cost of Goods Sold above.
+            Revenue = bills raised in range (repair jobs at full value, intake advance included). COGS = product FIFO cost + paid
+            service cost. Net Profit = Gross Profit − Expenses logged here; supplier payments aren&apos;t subtracted again — they fund
+            stock already priced into COGS. Collected = money actually received in range, including credit payments on older bills
+            and job advances taken at intake.
           </p>
+
+          <div className="nexora-card overflow-x-auto mb-8">
+            <p className="text-xs text-zinc-500 uppercase tracking-wider px-4 sm:px-5 pt-4 sm:pt-5 mb-2">Revenue &amp; Cost by Type</p>
+            <table className="w-full text-sm min-w-[560px]">
+              <thead>
+                <tr className="border-b border-zinc-100">
+                  <th className="text-left px-4 py-2 text-xs text-zinc-500 font-medium uppercase tracking-wider">Type</th>
+                  <th className="text-right px-4 py-2 text-xs text-zinc-500 font-medium uppercase tracking-wider">Revenue</th>
+                  <th className="text-right px-4 py-2 text-xs text-zinc-500 font-medium uppercase tracking-wider">Cost</th>
+                  <th className="text-right px-4 py-2 text-xs text-zinc-500 font-medium uppercase tracking-wider">Profit</th>
+                  <th className="text-right px-4 py-2 text-xs text-zinc-500 font-medium uppercase tracking-wider">Margin</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-50">
+                {ovLoading ? (
+                  <tr><td colSpan={5} className="text-center py-8 text-zinc-400">Loading…</td></tr>
+                ) : (
+                  <>
+                    {revenueRows.map((r) => {
+                      const profit = r.revenue - r.cost;
+                      return (
+                        <tr key={r.label}>
+                          <td className="px-4 py-2.5 font-medium text-ink">{r.label}</td>
+                          <td className="px-4 py-2.5 text-right">Rs. {r.revenue.toLocaleString()}</td>
+                          <td className="px-4 py-2.5 text-right text-zinc-500">Rs. {r.cost.toLocaleString()}</td>
+                          <td className={`px-4 py-2.5 text-right font-medium ${profit < 0 ? "text-red-600" : ""}`}>Rs. {profit.toLocaleString()}</td>
+                          <td className="px-4 py-2.5 text-right text-zinc-500">{r.revenue > 0 ? `${((profit / r.revenue) * 100).toFixed(1)}%` : "—"}</td>
+                        </tr>
+                      );
+                    })}
+                    {ov.adjustments !== 0 && (
+                      <tr>
+                        <td className="px-4 py-2.5 text-zinc-600">Discounts &amp; adjustments</td>
+                        <td className={`px-4 py-2.5 text-right ${ov.adjustments < 0 ? "text-red-600" : ""}`}>Rs. {ov.adjustments.toLocaleString()}</td>
+                        <td className="px-4 py-2.5 text-right text-zinc-500">—</td>
+                        <td className={`px-4 py-2.5 text-right ${ov.adjustments < 0 ? "text-red-600" : ""}`}>Rs. {ov.adjustments.toLocaleString()}</td>
+                        <td className="px-4 py-2.5" />
+                      </tr>
+                    )}
+                  </>
+                )}
+              </tbody>
+              {!ovLoading && (
+                <tfoot>
+                  <tr className="border-t border-zinc-100">
+                    <td className="px-4 py-2.5 font-medium">Total</td>
+                    <td className="px-4 py-2.5 text-right font-medium">Rs. {revenue.toLocaleString()}</td>
+                    <td className="px-4 py-2.5 text-right font-medium text-zinc-500">Rs. {cogs.toLocaleString()}</td>
+                    <td className={`px-4 py-2.5 text-right font-medium ${grossProfit < 0 ? "text-red-600" : ""}`}>Rs. {grossProfit.toLocaleString()}</td>
+                    <td className="px-4 py-2.5 text-right font-medium text-zinc-500">{margin.toFixed(1)}%</td>
+                  </tr>
+                  {ov.jobAdvancesBilled > 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-4 pb-3 text-[11px] text-zinc-400">
+                        Bills total Rs. {ov.billed.toLocaleString()} + Rs. {ov.jobAdvancesBilled.toLocaleString()} job advances taken at intake and deducted on those bills.
+                      </td>
+                    </tr>
+                  )}
+                </tfoot>
+              )}
+            </table>
+          </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-8">
             <div className="nexora-card p-4 sm:p-5 min-w-0">
-              <p className="text-xs text-zinc-500 uppercase tracking-wider mb-4">Payment Methods</p>
+              <p className="text-xs text-zinc-500 uppercase tracking-wider mb-4">Money Collected</p>
               {ovLoading ? (
                 <p className="text-sm text-zinc-400 text-center py-10">Loading…</p>
               ) : paymentBreakdown.length === 0 ? (
-                <p className="text-sm text-zinc-400 text-center py-10">No sales in range</p>
+                <p className="text-sm text-zinc-400 text-center py-10">Nothing collected in range</p>
               ) : (
                 <div className="space-y-3">
                   {paymentBreakdown.map((p) => (
                     <div key={p.method}>
                       <div className="flex justify-between text-sm mb-1">
-                        <span className="text-zinc-600">{SALE_PAYMENT_METHOD_LABEL[p.method] || p.method}</span>
+                        <span className="text-zinc-600">{COLLECTED_LABEL[p.method] || p.method}</span>
                         <span className="font-medium">Rs. {p.amount.toLocaleString()}</span>
                       </div>
                       <div className="h-1.5 bg-zinc-100 rounded-full overflow-hidden">
@@ -692,7 +864,13 @@ export default function FinancePage() {
                       </div>
                     </div>
                   ))}
+                  <div className="flex justify-between text-sm font-medium border-t border-zinc-100 pt-2">
+                    <span>Total collected</span><span>Rs. {totalCollected.toLocaleString()}</span>
+                  </div>
                 </div>
+              )}
+              {!ovLoading && creditOutstanding > 0 && (
+                <p className="text-xs text-amber-700 mt-3">Still owed on credit / advance bills in range: Rs. {creditOutstanding.toLocaleString()}</p>
               )}
             </div>
 
@@ -787,7 +965,7 @@ export default function FinancePage() {
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 mb-6">
             <div className="nexora-card p-4 sm:p-5 min-w-0">
-              <p className="text-[11px] sm:text-xs text-zinc-500 uppercase tracking-wider mb-2">Total Income</p>
+              <p className="text-[11px] sm:text-xs text-zinc-500 uppercase tracking-wider mb-2">Total Collected</p>
               <p className="font-prata text-lg sm:text-2xl text-ink truncate">{dbLoading ? "…" : `Rs. ${dbTotalIncome.toLocaleString()}`}</p>
             </div>
             <div className="nexora-card p-4 sm:p-5 min-w-0">
@@ -809,7 +987,7 @@ export default function FinancePage() {
               <thead>
                 <tr className="border-b border-zinc-100">
                   <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider">Date</th>
-                  <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider">Income</th>
+                  <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider">Collected</th>
                   <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider">Expenses</th>
                   <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider">Net</th>
                   <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider">Closing Balance</th>
