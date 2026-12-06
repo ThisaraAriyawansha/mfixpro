@@ -1325,6 +1325,16 @@ export default function SalesPage() {
                           : item.batchId
                             ? (canViewProductCost ? `Batch · Rs. ${item.costPrice?.toLocaleString()}/unit cost` : "Batch")
                             : "Auto (FIFO)"}
+                        {(() => {
+                          const min = products.find(p => p.id === item.productId)?.minSellingPrice;
+                          if (min == null || !(min > 0)) return null;
+                          const below = belowMinItems.some(b => b.tempId === item.tempId);
+                          return (
+                            <span className={below ? "text-red-500 font-medium" : "text-zinc-400"}>
+                              {" · "}Min: Rs. {min.toLocaleString()}
+                            </span>
+                          );
+                        })()}
                       </p>
                       {((item.warrantyMonths ?? 0) > 0 || item.warrantyNote) && (
                         <p className="text-xs text-zinc-500 mt-0.5">
