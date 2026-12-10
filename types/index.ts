@@ -311,10 +311,15 @@ export interface Sale {
   // attributable to the surcharge.
   kokoPayChargePercent?: number;
   kokoPayChargeAmount?: number;
-  // Same idea for a single-method Card sale with a card surcharge entered at
-  // checkout. Absent when no card % was applied.
+  // LEGACY (older sales only): card surcharge baked into item prices, same as
+  // KokoPay. New card sales use bankChargePercent/bankChargeAmount instead.
   cardChargePercent?: number;
   cardChargeAmount?: number;
+  // Card "Bank charges": added once to the bill as its own line (item prices
+  // untouched). totalAmount = subtotal - discount - points + bankChargeAmount.
+  // On a split sale the % applies to the card portion only.
+  bankChargePercent?: number;
+  bankChargeAmount?: number;
   paymentStatus: "paid" | "partial" | "pending";
   // Credit sale (paymentMethod "credit"): goods handed over now, paid later.
   // amountPaid + balanceDue always sum to totalAmount; paymentStatus moves

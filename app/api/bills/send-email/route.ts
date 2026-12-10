@@ -56,6 +56,8 @@ export async function POST(req: NextRequest) {
         items,
         subtotal: sale.subtotal || 0,
         discountAmount: sale.discountAmount || 0,
+        bankChargeAmount: sale.bankChargeAmount || 0,
+        bankChargePercent: sale.bankChargePercent || undefined,
         totalAmount: sale.totalAmount || 0,
         paymentMethod: sale.paymentMethod || "cash",
         shop,

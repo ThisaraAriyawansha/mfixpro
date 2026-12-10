@@ -251,11 +251,13 @@ export function billEmailTemplate(params: {
   items: { productName: string; qty: number; unitPrice: number; lineTotal: number }[];
   subtotal: number;
   discountAmount: number;
+  bankChargeAmount?: number;
+  bankChargePercent?: number;
   totalAmount: number;
   paymentMethod: string;
   shop: { name: string; phone?: string; email?: string };
 }) {
-  const { customerName, invoiceNo, items, subtotal, discountAmount, totalAmount, paymentMethod, shop } = params;
+  const { customerName, invoiceNo, items, subtotal, discountAmount, bankChargeAmount = 0, bankChargePercent, totalAmount, paymentMethod, shop } = params;
   const year = new Date().getFullYear();
   return shopEmailShell(
     `
@@ -289,6 +291,11 @@ export function billEmailTemplate(params: {
         <tr>
           <td style="padding:3px 0;font-size:12px;color:#999">Discount</td>
           <td style="padding:3px 0;font-size:12px;text-align:right;color:#dc2626">- Rs. ${discountAmount.toLocaleString()}</td>
+        </tr>` : ""}
+        ${bankChargeAmount > 0 ? `
+        <tr>
+          <td style="padding:3px 0;font-size:12px;color:#999">Bank Charges${bankChargePercent ? ` (${bankChargePercent}%)` : ""}</td>
+          <td style="padding:3px 0;font-size:12px;text-align:right">+ Rs. ${bankChargeAmount.toLocaleString()}</td>
         </tr>` : ""}
         <tr>
           <td style="padding:6px 0;font-size:14px;font-weight:bold;border-top:1px solid #eee">Total</td>

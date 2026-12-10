@@ -729,7 +729,7 @@ export default function BillsPage() {
       {/* Bill detail modal */}
       {viewSale && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto">
+          <div className="bg-white rounded-xl w-full max-w-2xl md:max-w-3xl lg:max-w-4xl xl:max-w-5xl max-h-[90vh] overflow-y-auto">
             <div className="px-6 py-4 border-b border-zinc-100 sticky top-0 bg-white">
               <div className="flex items-center justify-between">
                 <h2 className="font-prata text-lg">{viewSale.invoiceNo}</h2>
@@ -978,6 +978,7 @@ export default function BillsPage() {
                     <p className="text-sm font-medium">
                       {SALE_PAYMENT_METHOD_LABEL[viewSale.paymentMethod] || viewSale.paymentMethod}
                       {saleChargePercent(viewSale) > 0 && ` (${saleChargePercent(viewSale)}% surcharge)`}
+                      {(viewSale.bankChargeAmount ?? 0) > 0 && ` (${viewSale.bankChargePercent}% bank charges)`}
                     </p>
                   )}
                 </div>
@@ -1093,6 +1094,12 @@ export default function BillsPage() {
                     <span>- Rs. {viewSale.pointsRedeemed?.toLocaleString()}</span>
                   </div>
                 )}
+                {(viewSale.bankChargeAmount ?? 0) > 0 && (
+                  <div className="flex justify-between text-sm text-zinc-500">
+                    <span>Bank Charges{viewSale.bankChargePercent ? ` (${viewSale.bankChargePercent}%)` : ""}</span>
+                    <span>+ Rs. {viewSale.bankChargeAmount?.toLocaleString()}</span>
+                  </div>
+                )}
                 <div className="flex justify-between font-prata text-lg border-t border-zinc-100 pt-2 mt-2">
                   <span>Total</span><span>Rs. {viewSale.totalAmount?.toLocaleString()}</span>
                 </div>
@@ -1102,7 +1109,8 @@ export default function BillsPage() {
                   const itemsCost = (viewSale.items || []).reduce((t: number, it: any) => t + (Number(it.costPrice) || 0) * (Number(it.qty) || 0), 0);
                   const servicesCost = ((viewSale as any).services || []).reduce((t: number, s: any) => t + (s.chargeType === "free" ? 0 : Number(s.costPrice) || 0), 0);
                   const totalCost = itemsCost + servicesCost;
-                  const total = Number(viewSale.totalAmount) || 0;
+                  // Bank charges go to the bank, not the shop — keep them out of profit.
+                  const total = (Number(viewSale.totalAmount) || 0) - (Number(viewSale.bankChargeAmount) || 0);
                   const profit = total - totalCost;
                   const margin = total > 0 ? (profit / total) * 100 : 0;
                   return (

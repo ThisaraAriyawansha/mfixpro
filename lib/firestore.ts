@@ -640,6 +640,8 @@ export interface SaleData {
   kokoPayChargeAmount?: number;
   cardChargePercent?: number;
   cardChargeAmount?: number;
+  bankChargePercent?: number;
+  bankChargeAmount?: number;
   paymentStatus: "paid" | "partial" | "pending";
   isCredit?: boolean;
   creditKind?: "credit" | "advance";

@@ -380,12 +380,12 @@ export default function ManualPage() {
                 <>To change the %, press <B>Edit %</B>. KokoPay cannot be combined with another payment method.</>,
               ]} />
             </Sub>
-            <Sub title="Card charge %">
+            <Sub title="Card bank charges %">
               <Steps items={[
-                <>Press <B>Card</B>. A box asks for the <b>surcharge %</b> (for example the bank&apos;s card fee). Type it and confirm, or leave it empty for no charge.</>,
-                <>Just like KokoPay, each item price goes up by that % and the bill shows no separate fee line.</>,
+                <>Press <B>Card</B>. A box asks for the <b>bank charge %</b> (the bank&apos;s card fee). Type it and confirm, or leave it empty for no charge.</>,
+                <>Item prices stay the same. The % is added once to the whole bill as a separate <b>Bank charges</b> line above the Total, and it also shows on the printed bill, the emailed receipt and in Bills.</>,
                 <>To change it, press <B>Edit %</B> or press <B>Card</B> again.</>,
-                <><b>Part cash, part card</b>: after choosing Card (with its %), also press <B>Cash</B>. Type only the <b>Cash</b> amount. The <b>Card</b> amount fills in by itself: the rest of the bill <b>plus the % on that card part only</b>. Swipe exactly that amount. (No % yet? Press <B>+ Add card charge %</B>.)</>,
+                <><b>Part cash, part card</b>: after choosing Card (with its %), also press <B>Cash</B>. Type only the <b>Cash</b> amount. The <b>Card</b> amount fills in by itself: the rest of the bill <b>plus the % on that card part only</b>. Swipe exactly that amount. (No % yet? Press <B>+ Add bank charge %</B>.)</>,
               ]} />
             </Sub>
             <Sub title="Loyalty points">
