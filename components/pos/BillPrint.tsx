@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { getShopSettings } from "@/lib/firestore";
 import type { ShopSettings } from "@/types";
-import { SALE_PAYMENT_METHOD_LABEL } from "@/types";
+import { SALE_PAYMENT_METHOD_LABEL, saleBillCharges } from "@/types";
 
 interface BillPrintProps {
   sale: any;
@@ -155,12 +155,13 @@ export default function BillPrint({ sale }: BillPrintProps) {
               <span>- Rs. {sale.pointsRedeemed?.toLocaleString()}</span>
             </div>
           )}
-          {sale.bankChargeAmount > 0 && (
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.5mm 0", color: "#555" }}>
-              <span>Bank Charges{sale.bankChargePercent ? ` (${sale.bankChargePercent}%)` : ""}</span>
-              <span>+ Rs. {sale.bankChargeAmount?.toLocaleString()}</span>
+          {/* Amount only — the % stays off the customer's bill. */}
+          {saleBillCharges(sale).map((c) => (
+            <div key={c.method} style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.5mm 0", color: "#555" }}>
+              <span>{c.label}</span>
+              <span>+ Rs. {c.amount.toLocaleString()}</span>
             </div>
-          )}
+          ))}
           {sale.taxAmount > 0 && (
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9pt", padding: "1.5mm 0", color: "#555" }}>
               <span>Tax</span>

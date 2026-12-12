@@ -642,6 +642,9 @@ export interface SaleData {
   cardChargeAmount?: number;
   bankChargePercent?: number;
   bankChargeAmount?: number;
+  bankChargeMethod?: "card" | "kokopay";
+  kokoPayFeePercent?: number;
+  kokoPayFeeAmount?: number;
   paymentStatus: "paid" | "partial" | "pending";
   isCredit?: boolean;
   creditKind?: "credit" | "advance";

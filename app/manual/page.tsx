@@ -375,9 +375,10 @@ export default function ManualPage() {
             </Sub>
             <Sub title="KokoPay (pay in instalments)">
               <Steps items={[
-                <>Press <B>KokoPay</B>. A box asks for the <b>surcharge %</b>. Type it and confirm.</>,
-                <>Each item price in the cart goes up by that % automatically. The customer&apos;s bill shows the higher prices with no separate fee line.</>,
-                <>To change the %, press <B>Edit %</B>. KokoPay cannot be combined with another payment method.</>,
+                <>Press <B>KokoPay</B>. A box asks for the <b>KokoPay charge %</b>. Type it and confirm.</>,
+                <>Item prices stay the same. The % is added once to the whole bill as a separate <b>KokoPay charges</b> line above the Total, and it also shows on the printed bill, the emailed receipt and in Bills.</>,
+                <>To change the %, press <B>Edit %</B>.</>,
+                <><b>Split with KokoPay</b> (e.g. Cash + KokoPay, or Card + KokoPay): select both methods and type the other amount <b>before charges</b>. The KokoPay amount fills in by itself: the rest of the bill <b>plus the KokoPay % on that part only</b>. If Card is in the split, its bank % is added to the card part only. The bill shows <b>Bank Charges</b> and <b>KokoPay Charges</b> as separate lines.</>,
               ]} />
             </Sub>
             <Sub title="Card bank charges %">

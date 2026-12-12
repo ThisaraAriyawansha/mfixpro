@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAdminAuth, getAdminDb } from "@/lib/firebase-admin";
 import { sendMail, isValidEmail } from "@/lib/mailer";
 import { billEmailTemplate } from "@/lib/email-templates";
+import { saleBillCharges } from "@/types";
 
 export const dynamic = "force-dynamic";
 
@@ -56,8 +57,7 @@ export async function POST(req: NextRequest) {
         items,
         subtotal: sale.subtotal || 0,
         discountAmount: sale.discountAmount || 0,
-        bankChargeAmount: sale.bankChargeAmount || 0,
-        bankChargePercent: sale.bankChargePercent || undefined,
+        charges: saleBillCharges(sale).map((c) => ({ label: c.label, amount: c.amount })),
         totalAmount: sale.totalAmount || 0,
         paymentMethod: sale.paymentMethod || "cash",
         shop,

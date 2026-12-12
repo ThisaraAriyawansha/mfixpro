@@ -10,7 +10,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { downloadElementAsPdf, getElementPdfBase64 } from "@/lib/pdf";
 import AccessRestricted from "@/components/ui/AccessRestricted";
 import type { Sale, SalePaymentMethod } from "@/types";
-import { SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, creditBalance, isCreditOverdue, isAdvanceSale, salePaymentSplits } from "@/types";
+import { SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, creditBalance, isCreditOverdue, isAdvanceSale, salePaymentSplits, saleBillCharges, saleBillChargesTotal } from "@/types";
 
 type CreditFilter = "all" | "credit" | "advance" | "outstanding" | "overdue";
 type MethodFilter = "all" | SalePaymentMethod | "advance";
@@ -978,7 +978,7 @@ export default function BillsPage() {
                     <p className="text-sm font-medium">
                       {SALE_PAYMENT_METHOD_LABEL[viewSale.paymentMethod] || viewSale.paymentMethod}
                       {saleChargePercent(viewSale) > 0 && ` (${saleChargePercent(viewSale)}% surcharge)`}
-                      {(viewSale.bankChargeAmount ?? 0) > 0 && ` (${viewSale.bankChargePercent}% bank charges)`}
+                      {saleBillCharges(viewSale).map(c => ` (${c.percent ? `${c.percent}% ` : ""}${c.label.toLowerCase()})`).join("")}
                     </p>
                   )}
                 </div>
@@ -1094,12 +1094,12 @@ export default function BillsPage() {
                     <span>- Rs. {viewSale.pointsRedeemed?.toLocaleString()}</span>
                   </div>
                 )}
-                {(viewSale.bankChargeAmount ?? 0) > 0 && (
-                  <div className="flex justify-between text-sm text-zinc-500">
-                    <span>Bank Charges{viewSale.bankChargePercent ? ` (${viewSale.bankChargePercent}%)` : ""}</span>
-                    <span>+ Rs. {viewSale.bankChargeAmount?.toLocaleString()}</span>
+                {saleBillCharges(viewSale).map(c => (
+                  <div key={c.method} className="flex justify-between text-sm text-zinc-500">
+                    <span>{c.label}{c.percent ? ` (${c.percent}%)` : ""}</span>
+                    <span>+ Rs. {c.amount.toLocaleString()}</span>
                   </div>
-                )}
+                ))}
                 <div className="flex justify-between font-prata text-lg border-t border-zinc-100 pt-2 mt-2">
                   <span>Total</span><span>Rs. {viewSale.totalAmount?.toLocaleString()}</span>
                 </div>
@@ -1109,8 +1109,8 @@ export default function BillsPage() {
                   const itemsCost = (viewSale.items || []).reduce((t: number, it: any) => t + (Number(it.costPrice) || 0) * (Number(it.qty) || 0), 0);
                   const servicesCost = ((viewSale as any).services || []).reduce((t: number, s: any) => t + (s.chargeType === "free" ? 0 : Number(s.costPrice) || 0), 0);
                   const totalCost = itemsCost + servicesCost;
-                  // Bank charges go to the bank, not the shop — keep them out of profit.
-                  const total = (Number(viewSale.totalAmount) || 0) - (Number(viewSale.bankChargeAmount) || 0);
+                  // Bank/KokoPay charges go to the provider, not the shop — keep them out of profit.
+                  const total = (Number(viewSale.totalAmount) || 0) - saleBillChargesTotal(viewSale);
                   const profit = total - totalCost;
                   const margin = total > 0 ? (profit / total) * 100 : 0;
                   return (

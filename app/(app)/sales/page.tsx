@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState, useRef } from "react";
 import { getProducts, getCustomerByPhone, addCustomer, createSale, getBatches, getAvailableUnits, getMainCategories, getSubCategories, getCurrentOpenShift, openShift, closeShift, getJobsByStatus, updateJobStatus, getServices } from "@/lib/firestore";
-import { Product, Customer, CartItem, MainCategory, SubCategory, Shift, SalePaymentMethod, SalePaymentSplit, SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, jobServicesTotal, jobBillableServices, formatJobEstimate, Service, JobServiceItem } from "@/types";
+import { Product, Customer, CartItem, MainCategory, SubCategory, Shift, SalePaymentMethod, SalePaymentSplit, SALE_PAYMENT_METHODS, SALE_PAYMENT_METHOD_LABEL, CREDIT_SETTLE_METHODS, jobServicesTotal, jobBillableServices, formatJobEstimate, Service, JobServiceItem, saleBillCharges } from "@/types";
 import { Search, Plus, Minus, Trash2, Printer, User, X, Check, Download, Mail, Wallet, Lock, Wrench, Package, Hammer, Edit2, Clock } from "lucide-react";
 import { dateInputValue } from "@/lib/dates";
 import { useAuth } from "@/hooks/useAuth";
@@ -68,14 +68,13 @@ export default function SalesPage() {
   const [showCustomerPicker, setShowCustomerPicker] = useState(false);
   const [showAddCustomer, setShowAddCustomer] = useState(false);
   const [discount, setDiscount] = useState(0);
-  // 2+ selected = split payment (e.g. Cash + Card). KokoPay can never appear
-  // alongside another method — selecting it replaces the whole array, and
-  // selecting anything else while it's active replaces it right back out.
+  // 2+ selected = split payment (e.g. Cash + Card, Card + KokoPay). Only
+  // Credit is always alone.
   const [selectedMethods, setSelectedMethods] = useState<SalePaymentMethod[]>(["cash"]);
   const [splitAmounts, setSplitAmounts] = useState<Record<string, string>>({});
-  // Surcharge % for a single-method Card or KokoPay sale. Which method it
-  // belongs to is derived from selectedMethods (see chargeMethod below).
-  const [chargePercent, setChargePercent] = useState(0);
+  // Charge % per charged method — Card (bank charges) and KokoPay — each
+  // applied only to that method's own portion of the bill.
+  const [chargePercents, setChargePercents] = useState<{ card: number; kokopay: number }>({ card: 0, kokopay: 0 });
   const [chargeModalMethod, setChargeModalMethod] = useState<"card" | "kokopay" | null>(null);
   const [chargePercentInput, setChargePercentInput] = useState("");
   const [amountTendered, setAmountTendered] = useState("");
@@ -176,7 +175,9 @@ export default function SalesPage() {
       if (typeof d.pointsToRedeem === "number") setPointsToRedeem(d.pointsToRedeem);
       if (Array.isArray(d.selectedMethods) && d.selectedMethods.length) setSelectedMethods(d.selectedMethods);
       if (d.splitAmounts && typeof d.splitAmounts === "object") setSplitAmounts(d.splitAmounts);
-      if (typeof d.chargePercent === "number") setChargePercent(d.chargePercent);
+      if (d.chargePercents && typeof d.chargePercents === "object") {
+        setChargePercents({ card: Number(d.chargePercents.card) || 0, kokopay: Number(d.chargePercents.kokopay) || 0 });
+      }
       if (typeof d.amountTendered === "string") setAmountTendered(d.amountTendered);
       if (typeof d.creditDueDate === "string" && d.creditDueDate) setCreditDueDate(d.creditDueDate);
       if (typeof d.creditAdvance === "string") setCreditAdvance(d.creditAdvance);
@@ -198,7 +199,7 @@ export default function SalesPage() {
     try {
       sessionStorage.setItem(draftKey, JSON.stringify({
         cart, serviceLines, selectedCustomer, attachedJob, discount, pointsToRedeem,
-        selectedMethods, splitAmounts, chargePercent, amountTendered, note,
+        selectedMethods, splitAmounts, chargePercents, amountTendered, note,
         creditDueDate, creditAdvance, creditAdvanceMethod, creditKind,
         catalogTab, productSearch, serviceSearch, filterMainCat, filterSubCat,
       }));
@@ -206,7 +207,7 @@ export default function SalesPage() {
       // Storage full / blocked (private mode) — the POS still works, just unsaved.
     }
   }, [draftKey, cart, serviceLines, selectedCustomer, attachedJob, discount, pointsToRedeem,
-      selectedMethods, splitAmounts, chargePercent, amountTendered, note,
+      selectedMethods, splitAmounts, chargePercents, amountTendered, note,
       creditDueDate, creditAdvance, creditAdvanceMethod, creditKind,
       catalogTab, productSearch, serviceSearch, filterMainCat, filterSubCat]);
 
@@ -620,10 +621,7 @@ export default function SalesPage() {
   const updateDiscount = (tempId: string, disc: number) => {
     setCart(cart.map(i => {
       if (i.tempId !== tempId) return i;
-      // Clamp against the KokoPay-inflated price (what's actually charged),
-      // not the base DB price, so the discount input's own max lines up.
-      const effectivePrice = Math.round(i.unitPrice * chargeMultiplier);
-      const clamped = Math.max(0, Math.min(disc, effectivePrice));
+      const clamped = Math.max(0, Math.min(disc, i.unitPrice));
       return { ...i, discount: clamped, lineTotal: i.qty * (i.unitPrice - clamped) };
     }));
   };
@@ -670,83 +668,101 @@ export default function SalesPage() {
     setWarrantyModal(null);
   };
 
-  // KokoPay charges a per-item price increase — entered as a % at
-  // payment-method selection, it raises each product/service's own price
-  // rather than adding a separate "fee" line. chargeAmount is kept on the
-  // sale purely as reporting metadata.
+  // Card and KokoPay charges: item prices stay untouched. Each charged method
+  // adds its own % on its own portion of the bill (after discount/points) as
+  // a separate line — "Bank charges" for Card, "KokoPay charges" for
+  // KokoPay — stored as bankCharge* (card) and kokoPayFee* (KokoPay) and shown
+  // on screen, on the printed bill, the emailed receipt and in Bills.
+  // (Older sales stored cardChargePercent/Amount or kokoPayChargePercent/
+  // Amount with the % baked into item prices — those still display that way.)
   //
-  // Card works differently: item prices stay untouched and the card % is
-  // added once to the whole bill as a separate "Bank charges" line
-  // (bankChargeAmount), shown on screen, on the printed bill and in Bills.
-  // (Older card sales stored cardChargePercent/Amount with the % baked into
-  // item prices — those are still displayed that way.)
-  //
-  // KokoPay is always alone. Card can also sit inside a split (e.g. Cash +
-  // Card): there the % is charged only on the card portion — staff type the
-  // other legs, the card leg is the auto-filled remainder plus its fee.
-  const isKokoPay = selectedMethods.length === 1 && selectedMethods[0] === "kokopay";
+  // Split payments (e.g. Cash + KokoPay, Card + KokoPay): staff type each
+  // leg's amount *before* its charge. When a charged method is in the split,
+  // one charged leg is the auto-filled remainder (KokoPay first, else Card).
+  // Each charged leg then becomes base + its own fee — what is actually
+  // swiped / financed.
   const isCredit = selectedMethods.length === 1 && selectedMethods[0] === "credit";
   const isSplitMode = selectedMethods.length > 1;
-  const chargeMethod: "card" | "kokopay" | null =
-    isKokoPay ? "kokopay" : selectedMethods.includes("card") ? "card" : null;
-  const chargeMethodLabel = chargeMethod ? SALE_PAYMENT_METHOD_LABEL[chargeMethod] : "";
-  const isCardCharge = chargeMethod === "card" && chargePercent > 0;
-  const isSplitCardCharge = isSplitMode && isCardCharge;
+  const pctFor = (m: SalePaymentMethod) =>
+    (m === "card" || m === "kokopay") && selectedMethods.includes(m) ? chargePercents[m] : 0;
+  const cardPct = pctFor("card");
+  const kokoPct = pctFor("kokopay");
   const attachedJobServices = jobBillableServices(attachedJob);
   const baseJobServicesAmount = jobServicesTotal(attachedJobServices);
   const baseQuickServicesAmount = serviceLines.reduce((s, l) => s + l.price, 0);
   const baseCartSubtotal = cart.reduce((s, i) => s + i.lineTotal, 0);
-  const baseSubtotal = baseCartSubtotal + baseJobServicesAmount + baseQuickServicesAmount;
-  const otherLegsTotal = selectedMethods.filter(m => m !== "card").reduce((s, m) => s + (Number(splitAmounts[m]) || 0), 0);
-  // Card portion before its fee = what's left of the (pre-surcharge) bill
-  // after the cash/transfer legs.
-  const splitCardBase = Math.max(0, baseSubtotal - discount - pointsToRedeem - otherLegsTotal);
-  // Only KokoPay inflates item prices now; Card adds a bank-charge line instead.
-  const chargeMultiplier = chargeMethod === "kokopay" && chargePercent > 0 ? 1 + chargePercent / 100 : 1;
-  const jobServicesAmount = Math.round(baseJobServicesAmount * chargeMultiplier);
-  const cartSubtotal = cart.reduce((s, i) => {
-    const unitPrice = Math.round(i.unitPrice * chargeMultiplier);
-    return s + i.qty * (unitPrice - i.discount);
-  }, 0);
-  const quickServicesAmount = serviceLines.reduce((s, l) => s + Math.round(l.price * chargeMultiplier), 0);
-  const subtotal = cartSubtotal + jobServicesAmount + quickServicesAmount;
+  const subtotal = baseCartSubtotal + baseJobServicesAmount + baseQuickServicesAmount;
   const hasBillLines = cart.length > 0 || serviceLines.length > 0 || !!attachedJob;
-  const billBeforeBankCharge = Math.max(0, subtotal - discount - pointsToRedeem);
-  // Card % on the whole bill (after discount/points), or on the card leg only in a split.
-  const bankChargeAmount = isCardCharge
-    ? Math.round((isSplitCardCharge ? splitCardBase : billBeforeBankCharge) * chargePercent / 100)
-    : 0;
-  const totalAmount = billBeforeBankCharge + bankChargeAmount;
-  const chargeAmount = chargeMultiplier > 1 ? Math.max(0, subtotal - baseSubtotal) : 0;
+  const billBeforeCharges = Math.max(0, subtotal - discount - pointsToRedeem);
+  // In a split, the leg that takes "whatever is left" of the pre-charge bill.
+  const autoMethod: SalePaymentMethod | null = !isSplitMode
+    ? null
+    : kokoPct > 0 ? "kokopay" : cardPct > 0 ? "card" : null;
+  const typedBase = (m: SalePaymentMethod) => Number(splitAmounts[m]) || 0;
+  const otherBaseTotal = selectedMethods.filter(m => m !== autoMethod).reduce((s, m) => s + typedBase(m), 0);
+  const legBase = (m: SalePaymentMethod) =>
+    !isSplitMode ? billBeforeCharges
+      : m === autoMethod ? Math.max(0, billBeforeCharges - otherBaseTotal)
+        : typedBase(m);
+  const legFee = (m: SalePaymentMethod) => Math.round(legBase(m) * pctFor(m) / 100);
+  const legAmount = (m: SalePaymentMethod) => legBase(m) + legFee(m);
+  const bankChargeAmount = cardPct > 0 ? legFee("card") : 0;
+  const kokoPayFeeAmount = kokoPct > 0 ? legFee("kokopay") : 0;
+  const totalAmount = billBeforeCharges + bankChargeAmount + kokoPayFeeAmount;
   const change = Number(amountTendered) - totalAmount;
-  // With a split card charge the card leg isn't typed — it's whatever the
-  // (surcharged) total still needs after the other legs, so it always balances.
-  const splitCardLeg = Math.max(0, totalAmount - otherLegsTotal);
-  const legAmount = (m: SalePaymentMethod) =>
-    isSplitCardCharge && m === "card" ? splitCardLeg : Number(splitAmounts[m]) || 0;
   const splitAmountsTotal = selectedMethods.reduce((s, m) => s + legAmount(m), 0);
   const splitRemaining = totalAmount - splitAmountsTotal;
+  const setMethodPercent = (m: "card" | "kokopay", pct: number) =>
+    setChargePercents(prev => ({ ...prev, [m]: pct }));
   const toggleMethod = (value: SalePaymentMethod) => {
-    // The card % stays while Card stays selected (e.g. adding Cash to make a
-    // split); removing Card or leaving KokoPay clears it.
-    if (value === "card" || value === "credit" || selectedMethods.includes("kokopay")) setChargePercent(0);
+    // A method's % stays while it stays selected (e.g. adding Cash to make a
+    // split); adding or removing Card/KokoPay starts its % from 0.
+    if (value === "card" || value === "kokopay") setMethodPercent(value, 0);
+    if (value === "credit") setChargePercents({ card: 0, kokopay: 0 });
     setSelectedMethods(prev => {
-      // KokoPay and Credit are always alone — picking one, or leaving one, replaces the selection.
-      if (value === "credit" || prev.includes("kokopay") || prev.includes("credit")) return [value];
+      // Credit is always alone — picking it, or leaving it, replaces the selection.
+      if (value === "credit" || prev.includes("credit")) return [value];
       if (prev.includes(value)) return prev.length === 1 ? prev : prev.filter(m => m !== value);
       return [...prev, value];
     });
   };
   const openChargeModal = (method: "card" | "kokopay") => {
-    setChargePercentInput(chargeMethod === method && chargePercent > 0 ? String(chargePercent) : "");
+    setChargePercentInput(chargePercents[method] > 0 ? String(chargePercents[method]) : "");
     setChargeModalMethod(method);
   };
-  // KokoPay always goes through the % modal. Card does too when it would be
-  // the only method; inside a split it just toggles like Cash/Transfer.
+  // Card/KokoPay ask for their % in a modal:
+  //  - alone (or replacing plain Cash/Credit): the modal sets it as the only method;
+  //  - next to another Card/KokoPay, or inside a split: it's added to the
+  //    split first, then the modal asks for its %. Tapping a selected one
+  //    inside a split removes it, like Cash/Transfer.
   const handleMethodClick = (value: SalePaymentMethod) => {
-    if (value === "kokopay") openChargeModal("kokopay");
-    else if (value === "card" && !isSplitMode && !isCredit) openChargeModal("card");
-    else toggleMethod(value);
+    if (value !== "card" && value !== "kokopay") { toggleMethod(value); return; }
+    const selected = selectedMethods.includes(value);
+    if (isSplitMode) {
+      if (selected) { toggleMethod(value); return; }
+      toggleMethod(value);
+      openChargeModal(value);
+      return;
+    }
+    const sole = selectedMethods[0];
+    if (!selected && (sole === "card" || sole === "kokopay" || sole === "transfer")) {
+      toggleMethod(value);
+      openChargeModal(value);
+      return;
+    }
+    openChargeModal(value);
+  };
+  const applyChargeModal = () => {
+    if (!chargeModalMethod) return;
+    const pct = Math.max(0, Number(chargePercentInput) || 0);
+    if (selectedMethods.includes(chargeModalMethod)) {
+      setMethodPercent(chargeModalMethod, pct);
+    } else {
+      // Replacing Cash/Credit: this method becomes the only one.
+      setSelectedMethods([chargeModalMethod]);
+      setChargePercents({ card: 0, kokopay: 0, [chargeModalMethod]: pct });
+    }
+    setChargeModalMethod(null);
   };
 
   // Credit needs a known customer to chase the balance with.
@@ -783,7 +799,7 @@ export default function SalesPage() {
   // discount, minus that line's proportional share of the bill-level
   // discount — so moving the discount to the bill total can't sidestep it.
   // Products with no minSellingPrice set are skipped entirely.
-  const billDiscountRatio = baseSubtotal > 0 ? Math.min(1, discount / baseSubtotal) : 0;
+  const billDiscountRatio = subtotal > 0 ? Math.min(1, discount / subtotal) : 0;
   const belowMinItems = cart.flatMap(i => {
     const min = products.find(p => p.id === i.productId)?.minSellingPrice;
     if (min == null || !(min > 0)) return [];
@@ -814,28 +830,16 @@ export default function SalesPage() {
     }
     setProcessing(true);
     try {
-      // The stored sale carries KokoPay-inflated prices on each line. A card
-      // charge leaves item prices alone and is stored as bankChargeAmount.
-      const saleItems = cart.map(({ listPrice, ...i }) => {
-        if (chargeMultiplier === 1) return i;
-        const unitPrice = Math.round(i.unitPrice * chargeMultiplier);
-        return { ...i, unitPrice, lineTotal: i.qty * (unitPrice - i.discount) };
-      });
-      const quickServices: JobServiceItem[] = serviceLines.map(({ values, service, ...l }) => ({
-        ...l,
-        price: Math.round(l.price * chargeMultiplier),
-      }));
-      const saleServices = [
-        ...attachedJobServices.map((s) =>
-          s.chargeType === "paid" && chargeMultiplier > 1 ? { ...s, price: Math.round(s.price * chargeMultiplier) } : s
-        ),
-        ...quickServices,
-      ];
+      // Item prices are stored as-is; a Card/KokoPay charge is stored once
+      // on the sale as bankChargeAmount (with bankChargeMethod).
+      const saleItems = cart.map(({ listPrice, ...i }) => i);
+      const quickServices: JobServiceItem[] = serviceLines.map(({ values, service, ...l }) => l);
+      const saleServices = [...attachedJobServices, ...quickServices];
       const chargeFields = {
-        kokoPayChargePercent: chargeMethod === "kokopay" ? chargePercent : undefined,
-        kokoPayChargeAmount: chargeMethod === "kokopay" ? chargeAmount : undefined,
-        bankChargePercent: isCardCharge ? chargePercent : undefined,
-        bankChargeAmount: isCardCharge ? bankChargeAmount : undefined,
+        bankChargePercent: bankChargeAmount > 0 ? cardPct : undefined,
+        bankChargeAmount: bankChargeAmount > 0 ? bankChargeAmount : undefined,
+        kokoPayFeePercent: kokoPayFeeAmount > 0 ? kokoPct : undefined,
+        kokoPayFeeAmount: kokoPayFeeAmount > 0 ? kokoPayFeeAmount : undefined,
       };
       const payments: SalePaymentSplit[] | undefined = isSplitMode
         ? selectedMethods.map(m => ({ method: m, amount: legAmount(m) }))
@@ -1249,7 +1253,7 @@ export default function SalesPage() {
                   <div key={s.id} className="flex items-center justify-between text-xs">
                     <span className="text-zinc-600">{s.name}{s.chargeType === "free" && s.freeReason ? ` — ${s.freeReason}` : ""}</span>
                     <span className={`font-medium ${s.chargeType === "free" ? "text-green-600" : "text-ink"}`}>
-                      {s.chargeType === "free" ? "Free" : `Rs. ${Math.round(Number(s.price) * chargeMultiplier).toLocaleString()}`}
+                      {s.chargeType === "free" ? "Free" : `Rs. ${Number(s.price).toLocaleString()}`}
                     </span>
                   </div>
                 ))}
@@ -1286,7 +1290,7 @@ export default function SalesPage() {
                       )}
                     </div>
                     <span className="text-sm font-medium text-ink whitespace-nowrap">
-                      Rs. {Math.round(line.price * chargeMultiplier).toLocaleString()}
+                      Rs. {line.price.toLocaleString()}
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button onClick={() => editServiceLine(line)} className="text-red-500 hover:text-red-700 transition-colors" title="Edit price / details">
@@ -1297,9 +1301,6 @@ export default function SalesPage() {
                       </button>
                     </div>
                   </div>
-                  {chargeMultiplier > 1 && (
-                    <p className="text-[11px] text-zinc-400 mt-1 text-right">Rs. {line.price.toLocaleString()} + {chargePercent}% {chargeMethodLabel}</p>
-                  )}
                 </div>
               ))}
             </div>
@@ -1314,7 +1315,7 @@ export default function SalesPage() {
           ) : (
             <div className="divide-y divide-zinc-50">
               {cart.map(item => {
-                const displayUnitPrice = Math.round(item.unitPrice * chargeMultiplier);
+                const displayUnitPrice = item.unitPrice;
                 const displayLineTotal = item.qty * (displayUnitPrice - item.discount);
                 return (
                 <div key={item.tempId} className="px-4 py-3">
@@ -1405,9 +1406,6 @@ export default function SalesPage() {
                       </p>
                     );
                   })()}
-                  {chargeMultiplier > 1 && (
-                    <p className="text-[11px] text-zinc-400 mt-1 text-right">Rs. {item.unitPrice.toLocaleString()}/unit + {chargePercent}% {chargeMethodLabel} = Rs. {displayUnitPrice.toLocaleString()}</p>
-                  )}
                 </div>
                 );
               })}
@@ -1454,31 +1452,33 @@ export default function SalesPage() {
               />
             </div>
           )}
-          {isCardCharge && (
-            <div className="flex items-center justify-between text-sm">
+          {([
+            { m: "card" as const, label: "Bank charges", pct: cardPct, amount: bankChargeAmount },
+            { m: "kokopay" as const, label: "KokoPay charges", pct: kokoPct, amount: kokoPayFeeAmount },
+          ]).filter(c => c.pct > 0).map(c => (
+            <div key={c.m} className="flex items-center justify-between text-sm">
               <span className="text-zinc-500">
-                Bank charges
-                <span className="text-xs text-zinc-400"> ({chargePercent}%{isSplitCardCharge ? " on card portion" : ""})</span>
+                {c.label}
+                <span className="text-xs text-zinc-400"> ({c.pct}%{isSplitMode ? ` on ${SALE_PAYMENT_METHOD_LABEL[c.m]} portion` : ""})</span>
                 <button
                   type="button"
-                  onClick={() => openChargeModal("card")}
+                  onClick={() => openChargeModal(c.m)}
                   className="ml-2 text-xs underline text-zinc-500 hover:text-black"
                 >
                   Edit %
                 </button>
               </span>
-              <span>+ Rs. {bankChargeAmount.toLocaleString()}</span>
+              <span>+ Rs. {c.amount.toLocaleString()}</span>
             </div>
-          )}
+          ))}
           <div className="flex items-baseline justify-between font-prata border-t border-dashed border-zinc-200 pt-2.5">
             <span className="text-base">Total</span>
             <span className="text-xl">Rs. {totalAmount.toLocaleString()}</span>
           </div>
 
-          {/* Payment method — tap more than one (except KokoPay, which is
-              always alone) to split the total across methods */}
-          <div className={`grid gap-2 ${isSplitMode ? "grid-cols-3" : "grid-cols-4"}`}>
-            {SALE_PAYMENT_METHODS.filter(({ value }) => value !== "kokopay" || !isSplitMode).map(({ value, label }) => (
+          {/* Payment method — tap more than one to split the total across methods */}
+          <div className="grid gap-2 grid-cols-4">
+            {SALE_PAYMENT_METHODS.map(({ value, label }) => (
               <button
                 key={value}
                 onClick={() => handleMethodClick(value)}
@@ -1591,51 +1591,49 @@ export default function SalesPage() {
             );
           })()}
 
-          {isKokoPay && (
-            <div className="flex items-center justify-between text-xs bg-zinc-50 rounded px-3 py-2">
-              <span className="text-zinc-500">
-                Item prices above include a {chargePercent}% {chargeMethodLabel} surcharge (Rs. {chargeAmount.toLocaleString()}) — staff view only, not shown on the customer's bill
-              </span>
-              <button
-                type="button"
-                onClick={() => openChargeModal("kokopay")}
-                className="underline text-zinc-500 hover:text-black shrink-0 ml-2"
-              >
-                Edit %
-              </button>
-            </div>
-          )}
-          {isSplitMode && chargeMethod === "card" && chargePercent <= 0 && (
+          {isSplitMode && (["card", "kokopay"] as const).filter(m => selectedMethods.includes(m) && chargePercents[m] <= 0).map(m => (
             <button
+              key={m}
               type="button"
-              onClick={() => openChargeModal("card")}
-              className="text-xs underline text-zinc-500 hover:text-black"
+              onClick={() => openChargeModal(m)}
+              className="block text-xs underline text-zinc-500 hover:text-black"
             >
-              + Add bank charge %
+              + Add {m === "card" ? "bank" : "KokoPay"} charge %
             </button>
-          )}
+          ))}
 
           {isSplitMode ? (
             <div className="space-y-2">
-              {selectedMethods.map(m => (
-                <div key={m} className="flex items-center gap-2">
-                  <span className="text-xs font-medium text-zinc-500 w-16 shrink-0">{SALE_PAYMENT_METHOD_LABEL[m]}</span>
-                  {isSplitCardCharge && m === "card" ? (
-                    <div className="flex-1 py-1.5 px-3 text-sm bg-zinc-50 border border-zinc-200 rounded">
-                      Rs. {splitCardLeg.toLocaleString()}
-                      <span className="text-xs text-zinc-400 ml-1">(Rs. {splitCardBase.toLocaleString()} + bank charge Rs. {bankChargeAmount.toLocaleString()} — swipe this)</span>
-                    </div>
-                  ) : (
-                    <input
-                      type="number"
-                      value={splitAmounts[m] ?? ""}
-                      onChange={e => setSplitAmounts(prev => ({ ...prev, [m]: e.target.value }))}
-                      className="nexora-input flex-1 py-1.5 text-sm"
-                      placeholder="0"
-                    />
+              {selectedMethods.map(m => {
+                const fee = legFee(m);
+                const feeLabel = m === "kokopay" ? "KokoPay charge" : "bank charge";
+                return (
+                <div key={m}>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium text-zinc-500 w-16 shrink-0">{SALE_PAYMENT_METHOD_LABEL[m]}</span>
+                    {m === autoMethod ? (
+                      <div className="flex-1 py-1.5 px-3 text-sm bg-zinc-50 border border-zinc-200 rounded">
+                        Rs. {legAmount(m).toLocaleString()}
+                        <span className="text-xs text-zinc-400 ml-1">(Rs. {legBase(m).toLocaleString()} + {feeLabel} Rs. {fee.toLocaleString()})</span>
+                      </div>
+                    ) : (
+                      <input
+                        type="number"
+                        value={splitAmounts[m] ?? ""}
+                        onChange={e => setSplitAmounts(prev => ({ ...prev, [m]: e.target.value }))}
+                        className="nexora-input flex-1 py-1.5 text-sm"
+                        placeholder="0"
+                      />
+                    )}
+                  </div>
+                  {m !== autoMethod && fee > 0 && (
+                    <p className="text-[11px] text-zinc-400 mt-0.5 text-right">
+                      + {feeLabel} Rs. {fee.toLocaleString()} = Rs. {legAmount(m).toLocaleString()} to pay by {SALE_PAYMENT_METHOD_LABEL[m]}
+                    </p>
                   )}
                 </div>
-              ))}
+                );
+              })}
               <p className={`text-xs font-medium text-right ${splitRemaining === 0 ? "text-green-600" : "text-red-600"}`}>
                 {splitRemaining === 0 ? "Balanced" : splitRemaining > 0 ? `Remaining: Rs. ${splitRemaining.toLocaleString()}` : `Over by Rs. ${Math.abs(splitRemaining).toLocaleString()}`}
               </p>
@@ -2113,16 +2111,15 @@ export default function SalesPage() {
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
           <div className="bg-white rounded-xl w-full max-w-sm mx-4">
             <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-100">
-              <h2 className="font-prata text-base">{chargeModalMethod === "card" ? "Card · Bank Charges" : `${SALE_PAYMENT_METHOD_LABEL[chargeModalMethod]} Charge`}</h2>
+              <h2 className="font-prata text-base">{chargeModalMethod === "card" ? "Card · Bank Charges" : "KokoPay Charges"}</h2>
               <button onClick={() => setChargeModalMethod(null)}><X size={16} className="text-zinc-400" /></button>
             </div>
             <div className="p-4 space-y-3">
               <div>
-                <label className="text-xs text-zinc-500 mb-1 block">{chargeModalMethod === "card" ? "Bank charge percentage (%)" : "Surcharge percentage (%)"}</label>
+                <label className="text-xs text-zinc-500 mb-1 block">{chargeModalMethod === "card" ? "Bank charge percentage (%)" : "KokoPay charge percentage (%)"}</label>
                 <p className="text-xs text-zinc-400 mb-2">
-                  {chargeModalMethod === "card"
-                    ? "Added once to the bill total as a separate \"Bank charges\" line — item prices stay the same. Leave empty or 0 for no bank charge."
-                    : `Raises every item's own price by this % — the bill won't show a separate ${SALE_PAYMENT_METHOD_LABEL[chargeModalMethod]} fee line, just higher item prices.`}
+                  Added once to the bill total as a separate &quot;{chargeModalMethod === "card" ? "Bank charges" : "KokoPay charges"}&quot; line — item prices stay the same.
+                  {chargeModalMethod === "card" && " Leave empty or 0 for no bank charge."}
                 </p>
                 <input
                   type="number"
@@ -2136,24 +2133,25 @@ export default function SalesPage() {
                 />
                 {chargePercentInput !== "" && Number(chargePercentInput) >= 0 && (
                   <p className="text-xs text-zinc-400 mt-1.5">
-                    {chargeModalMethod === "card" ? (() => {
-                      const base = isSplitMode ? splitCardBase : billBeforeBankCharge;
+                    {(() => {
+                      // Mirrors legBase(): in a split this method's portion is
+                      // either typed or (KokoPay first, else Card) the auto remainder.
+                      const m = chargeModalMethod;
+                      const inSplit = isSplitMode && selectedMethods.includes(m);
+                      const wouldBeAuto = m === "kokopay" || kokoPct <= 0;
+                      const base = !inSplit
+                        ? billBeforeCharges
+                        : wouldBeAuto
+                          ? Math.max(0, billBeforeCharges - selectedMethods.filter(x => x !== m).reduce((s, x) => s + typedBase(x), 0))
+                          : typedBase(m);
                       const fee = Math.round(base * Number(chargePercentInput) / 100);
-                      return <>{isSplitMode ? "Card portion" : "Bill"} Rs. {base.toLocaleString()} + bank charges Rs. {fee.toLocaleString()} = Rs. {(base + fee).toLocaleString()}</>;
-                    })()
-                      : <>Subtotal Rs. {baseSubtotal.toLocaleString()} → Rs. {Math.round(baseSubtotal * (1 + Number(chargePercentInput) / 100)).toLocaleString()}</>}
+                      return <>{inSplit ? `${SALE_PAYMENT_METHOD_LABEL[m]} portion` : "Bill"} Rs. {base.toLocaleString()} + {m === "card" ? "bank" : "KokoPay"} charges Rs. {fee.toLocaleString()} = Rs. {(base + fee).toLocaleString()}</>;
+                    })()}
                   </p>
                 )}
               </div>
               <button
-                onClick={() => {
-                  const pct = Math.max(0, Number(chargePercentInput) || 0);
-                  setChargePercent(pct);
-                  // Card inside a split keeps the split; otherwise the method
-                  // becomes the only one.
-                  if (!(chargeModalMethod === "card" && isSplitMode)) setSelectedMethods([chargeModalMethod]);
-                  setChargeModalMethod(null);
-                }}
+                onClick={applyChargeModal}
                 className="nexora-btn nexora-btn-primary w-full justify-center"
               >
                 Apply
@@ -2353,9 +2351,9 @@ export default function SalesPage() {
               <h2 className="font-prata text-xl text-ink mb-1">{completedSale.isCredit ? (completedSale.creditKind === "advance" ? "Advance Payment Saved" : "Credit Sale Saved") : "Sale Complete"}</h2>
               <p className="text-zinc-500 text-sm mb-1">{completedSale.invoiceNo}</p>
               <p className="text-2xl font-prata text-ink mt-3">Rs. {completedSale.totalAmount?.toLocaleString()}</p>
-              {completedSale.bankChargeAmount > 0 && (
-                <p className="text-xs text-zinc-500 mt-1">Includes bank charges Rs. {completedSale.bankChargeAmount.toLocaleString()} ({completedSale.bankChargePercent}%)</p>
-              )}
+              {saleBillCharges(completedSale).map(c => (
+                <p key={c.method} className="text-xs text-zinc-500 mt-1">Includes {c.label.toLowerCase()} Rs. {c.amount.toLocaleString()}{c.percent ? ` (${c.percent}%)` : ""}</p>
+              ))}
               {completedSale.isCredit && (
                 <div className={`mt-3 rounded-lg border px-3 py-2 text-sm ${completedSale.creditKind === "advance" ? "bg-violet-50 border-violet-200 text-violet-800" : "bg-amber-50 border-amber-200 text-amber-800"}`}>
                   {completedSale.amountPaid > 0 && <p>Advance: Rs. {completedSale.amountPaid.toLocaleString()}</p>}

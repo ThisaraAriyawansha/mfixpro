@@ -260,9 +260,9 @@ export function isCreditOverdue(sale: Pick<Sale, "isCredit" | "balanceDue" | "to
   return endOfDue.getTime() < Date.now();
 }
 
-// One leg of a split payment — e.g. { method: "cash", amount: 1000 }. KokoPay
-// can never appear alongside another method (enforced at checkout), so a
-// "payments" array containing "kokopay" always has exactly one entry.
+// One leg of a split payment — e.g. { method: "cash", amount: 1000 }. A Card
+// or KokoPay leg's amount includes that method's own charge. (Older sales
+// never combined KokoPay with another method.)
 export interface SalePaymentSplit {
   method: SalePaymentMethod;
   amount: number;
@@ -275,6 +275,41 @@ export function salePaymentSplits(sale: Pick<Sale, "payments" | "paymentMethod" 
   return sale.payments && sale.payments.length > 0
     ? sale.payments
     : [{ method: sale.paymentMethod, amount: sale.totalAmount }];
+}
+
+// The separate charge lines on a bill (Bank charges for Card, KokoPay
+// charges for KokoPay), in display order. Empty for sales without any.
+export interface SaleBillCharge {
+  method: "card" | "kokopay";
+  label: string;
+  percent?: number;
+  amount: number;
+}
+export function saleBillCharges(sale: {
+  bankChargeAmount?: number;
+  bankChargePercent?: number;
+  bankChargeMethod?: string;
+  kokoPayFeeAmount?: number;
+  kokoPayFeePercent?: number;
+} | null | undefined): SaleBillCharge[] {
+  if (!sale) return [];
+  const out: SaleBillCharge[] = [];
+  if ((sale.bankChargeAmount || 0) > 0) {
+    const koko = sale.bankChargeMethod === "kokopay";
+    out.push({
+      method: koko ? "kokopay" : "card",
+      label: koko ? "KokoPay Charges" : "Bank Charges",
+      percent: sale.bankChargePercent,
+      amount: sale.bankChargeAmount!,
+    });
+  }
+  if ((sale.kokoPayFeeAmount || 0) > 0) {
+    out.push({ method: "kokopay", label: "KokoPay Charges", percent: sale.kokoPayFeePercent, amount: sale.kokoPayFeeAmount! });
+  }
+  return out;
+}
+export function saleBillChargesTotal(sale: Parameters<typeof saleBillCharges>[0]) {
+  return saleBillCharges(sale).reduce((s, c) => s + c.amount, 0);
 }
 
 export interface Sale {
@@ -304,6 +339,7 @@ export interface Sale {
   // Amounts sum to exactly totalAmount. Absent for ordinary single-method
   // sales — use salePaymentSplits() to normalize either shape.
   payments?: SalePaymentSplit[];
+  // LEGACY (older sales only; new KokoPay sales use bankCharge* below).
   // Set only when paymentMethod is "kokopay" — the surcharge % entered at
   // checkout. It's applied directly to every item's own price (items/
   // services above already reflect it), not added as a separate line, so
@@ -315,11 +351,18 @@ export interface Sale {
   // KokoPay. New card sales use bankChargePercent/bankChargeAmount instead.
   cardChargePercent?: number;
   cardChargeAmount?: number;
-  // Card "Bank charges": added once to the bill as its own line (item prices
-  // untouched). totalAmount = subtotal - discount - points + bankChargeAmount.
-  // On a split sale the % applies to the card portion only.
+  // Card "Bank charges" / KokoPay charges: added once to the bill as its own
+  // line (item prices untouched). totalAmount = subtotal - discount - points
+  // + bankChargeAmount. On a split sale the card % applies to the card
+  // portion only. bankChargeMethod absent = "card".
   bankChargePercent?: number;
   bankChargeAmount?: number;
+  // Only on a few sales saved before KokoPay got its own fields below:
+  // "kokopay" means bankCharge* above was really the KokoPay charge.
+  bankChargeMethod?: "card" | "kokopay";
+  // KokoPay charges: same idea as bankCharge*, on the KokoPay portion.
+  kokoPayFeePercent?: number;
+  kokoPayFeeAmount?: number;
   paymentStatus: "paid" | "partial" | "pending";
   // Credit sale (paymentMethod "credit"): goods handed over now, paid later.
   // amountPaid + balanceDue always sum to totalAmount; paymentStatus moves
