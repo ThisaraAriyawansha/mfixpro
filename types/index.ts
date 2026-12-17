@@ -454,6 +454,25 @@ export interface Expense {
   // payout doesn't read as a shortage. Only linkable to a still-open shift.
   shiftId?: string;
   shiftNo?: string;
+  // Set on "shop use" expenses — the shop's own stock used internally (e.g. a
+  // keyboard for the counter PC). amount is the items' cost price; deleting
+  // the expense puts the stock back (see addStockExpense / deleteExpense).
+  source?: "stock";
+  // Stock cost of the items; `amount` may differ if it was edited on the form.
+  costAmount?: number;
+  stockLocation?: StockLocation;
+  stockItems?: {
+    productId: string;
+    productName: string;
+    sku: string;
+    qty: number;
+    serialNumbers?: string[];
+    unitIds?: string[];
+    costPrice: number;
+    costTotal?: number;
+    amount?: number;
+    batchAllocations?: { batchId: string; qty: number }[];
+  }[];
   createdAt?: any;
 }
 

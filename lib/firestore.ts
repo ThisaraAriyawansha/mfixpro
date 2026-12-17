@@ -4083,6 +4083,159 @@ export async function addExpense(data: ExpenseData): Promise<{ expenseId: string
   });
 }
 
+// ─── STOCK EXPENSES (shop's own stock used internally) ────────────────────────
+// e.g. a keyboard taken off the shelf for the front-desk PC. In one
+// transaction the stock leaves inventory (batches FIFO / chosen serials, like
+// a Stock Out) and an Expense is logged at the items' true cost price, so
+// Net Profit picks it up. No cash moves, so it's never linked to a shift.
+// The consumed batches/units are stored on the expense so deleteExpense()
+// can put the stock back exactly where it came from.
+
+export interface StockExpenseItemData extends StockOutItemData {
+  // Expense amount for this line as entered on the form. Omitted = use the
+  // line's true cost (cost price × qty from the consumed batches/units).
+  amount?: number;
+}
+
+export interface StockExpenseData {
+  category: ExpenseCategory;
+  note?: string;
+  paidById: string;
+  paidByName: string;
+  location: StockLocation;
+  items: StockExpenseItemData[];
+}
+
+export async function addStockExpense(data: StockExpenseData): Promise<{ expenseId: string; expenseNo: string; amount: number }> {
+  if (data.items.length === 0) throw new Error("Add at least one item");
+  const locLabel = data.location === "showroom" ? "Showroom" : "Stores";
+  const isSerial = (item: StockOutItemData) => !!item.serialNumbers && item.serialNumbers.length > 0;
+
+  const candidateBatchIds = await Promise.all(data.items.map((item) => getCandidateBatchIds(item.productId, data.location)));
+  const resolvedUnits = await Promise.all(
+    data.items.map((item) =>
+      isSerial(item) ? getUnitsBySerialNumbers(item.productId, item.serialNumbers!) : Promise.resolve<any[]>([])
+    )
+  );
+
+  return runTransaction(db, async (tx) => {
+    // ---- Reads ----
+    const counterRef = doc(db, "counters", "expense");
+    const counterDoc = await tx.get(counterRef);
+    const batchSnaps: any[][] = await Promise.all(
+      data.items.map((item, i) =>
+        Promise.all(candidateBatchIds[i].map((id) => tx.get(doc(db, "products", item.productId, "batches", id))))
+      )
+    );
+    const unitSnaps: any[][] = await Promise.all(
+      data.items.map((item, i) =>
+        Promise.all(resolvedUnits[i].map((u) => tx.get(doc(db, "products", item.productId, "units", u.id))))
+      )
+    );
+
+    const allocations = data.items.map((item, i) => {
+      if (!isSerial(item)) {
+        if (!item.qty || item.qty <= 0) throw new Error(`Enter a quantity for "${item.productName}".`);
+        return allocateFifo(candidateBatchIds[i], batchSnaps[i], item.qty, item.productName);
+      }
+      if (resolvedUnits[i].length !== item.serialNumbers!.length) {
+        throw new Error(`Some serial numbers for "${item.productName}" were not found.`);
+      }
+      const units = unitSnaps[i].map((snap, j) => {
+        const u = snap.exists() ? (snap.data() as { status: string; location?: StockLocation; batchId: string }) : null;
+        if (!u || u.status !== "in_stock" || (u.location ?? "stores") !== data.location) {
+          throw new Error(`"${resolvedUnits[i][j].serialNumber}" is not available in ${locLabel}.`);
+        }
+        return { unitId: resolvedUnits[i][j].id as string, batchId: u.batchId };
+      });
+      return allocateFromUnits(candidateBatchIds[i], batchSnaps[i], units);
+    });
+
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+    const lines = data.items.map((item, i) => {
+      const costTotal = round2(allocations[i].costPrice * item.qty);
+      const entered = item.amount;
+      if (entered != null && (!Number.isFinite(entered) || entered < 0)) {
+        throw new Error(`Enter a valid amount for "${item.productName}".`);
+      }
+      return {
+        productId: item.productId,
+        productName: item.productName,
+        sku: item.sku,
+        qty: item.qty,
+        serialNumbers: item.serialNumbers ?? [],
+        unitIds: resolvedUnits[i].map((u) => u.id as string),
+        costPrice: allocations[i].costPrice,
+        costTotal,
+        amount: entered != null ? round2(entered) : costTotal,
+        batchAllocations: allocations[i].consumed.map((c) => ({ batchId: c.batchId, qty: c.qty })),
+      };
+    });
+    const amount = round2(lines.reduce((s, l) => s + l.amount, 0));
+    const costAmount = round2(lines.reduce((s, l) => s + l.costTotal, 0));
+    if (amount <= 0) throw new Error("Expense amount must be greater than zero");
+
+    // ---- Writes ----
+    const current = counterDoc.exists() ? (counterDoc.data().value as number) : 0;
+    const next = current + 1;
+    tx.set(counterRef, { value: next });
+    const expenseNo = `EXP-${String(next).padStart(5, "0")}`;
+
+    const itemSummary = lines.map((l) => `${l.qty} × ${l.productName}`).join(", ");
+    const expenseRef = doc(collection(db, "expenses"));
+    tx.set(expenseRef, {
+      expenseNo,
+      category: data.category,
+      amount,
+      note: data.note?.trim() ? `${data.note.trim()} (${itemSummary})` : `Shop use: ${itemSummary}`,
+      paidById: data.paidById,
+      paidByName: data.paidByName,
+      source: "stock",
+      costAmount,
+      stockLocation: data.location,
+      stockItems: lines,
+      createdAt: serverTimestamp(),
+    });
+
+    const stockField = data.location === "showroom" ? "showroomStock" : "storesStock";
+    data.items.forEach((item, i) => {
+      tx.update(doc(db, "products", item.productId), {
+        totalStock: increment(-item.qty),
+        [stockField]: increment(-item.qty),
+      });
+      for (const c of allocations[i].consumed) {
+        tx.update(doc(db, "products", item.productId, "batches", c.batchId), {
+          remainingQty: increment(-c.qty),
+          status: c.remainingAfter <= 0 ? "depleted" : "active",
+        });
+      }
+      for (const unitId of lines[i].unitIds) {
+        tx.update(doc(db, "products", item.productId, "units", unitId), {
+          status: "issued",
+          expenseId: expenseRef.id,
+          issuedAt: serverTimestamp(),
+        });
+      }
+      tx.set(doc(collection(db, "stock_movements")), {
+        productId: item.productId,
+        type: "out",
+        qty: -item.qty,
+        referenceId: expenseRef.id,
+        referenceType: "expense",
+        note: `Shop use — ${expenseNo}`,
+        performedBy: data.paidById,
+        performedByName: data.paidByName,
+        location: data.location,
+        reason: "other",
+        reasonDetail: "Shop use (expense)",
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    return { expenseId: expenseRef.id, expenseNo, amount };
+  });
+}
+
 // ─── EXPENSE CATEGORIES (user-defined, on top of the built-in ones) ───────────
 // The category's name is stored directly as the expense's `category` value,
 // so existing labeling (`LABEL[c] || c`) displays it without a lookup.
@@ -4117,11 +4270,18 @@ export async function getExpenses(opts?: { category?: ExpenseCategory; fromDate?
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
-export async function deleteExpense(expenseId: string) {
+export async function deleteExpense(expenseId: string, performedBy?: { uid: string; name: string }) {
   const expenseRef = doc(db, "expenses", expenseId);
   const expenseSnap = await getDoc(expenseRef);
   if (!expenseSnap.exists()) throw new Error("Expense not found");
-  const expense = expenseSnap.data() as { amount: number; shiftId?: string };
+  const expense = expenseSnap.data() as {
+    amount: number;
+    shiftId?: string;
+    expenseNo?: string;
+    source?: string;
+    stockLocation?: StockLocation;
+    stockItems?: { productId: string; qty: number; unitIds?: string[]; batchAllocations?: { batchId: string; qty: number }[] }[];
+  };
   const shiftRef = expense.shiftId ? doc(db, "shifts", expense.shiftId) : null;
 
   return runTransaction(db, async (tx) => {
@@ -4130,6 +4290,43 @@ export async function deleteExpense(expenseId: string) {
 
     tx.delete(expenseRef);
 
+    // Shop-use stock expense: put the items back on the shelf they came from.
+    if (expense.source === "stock" && expense.stockItems?.length) {
+      const loc = expense.stockLocation ?? "stores";
+      const stockField = loc === "showroom" ? "showroomStock" : "storesStock";
+      for (const item of expense.stockItems) {
+        tx.update(doc(db, "products", item.productId), {
+          totalStock: increment(item.qty),
+          [stockField]: increment(item.qty),
+        });
+        for (const b of item.batchAllocations ?? []) {
+          tx.update(doc(db, "products", item.productId, "batches", b.batchId), {
+            remainingQty: increment(b.qty),
+            status: "active",
+          });
+        }
+        for (const unitId of item.unitIds ?? []) {
+          tx.update(doc(db, "products", item.productId, "units", unitId), {
+            status: "in_stock",
+            expenseId: null,
+            issuedAt: null,
+          });
+        }
+        tx.set(doc(collection(db, "stock_movements")), {
+          productId: item.productId,
+          type: "in",
+          qty: item.qty,
+          referenceId: expenseId,
+          referenceType: "expense_reversal",
+          note: `Returned to stock — ${expense.expenseNo ?? "expense"} deleted`,
+          performedBy: performedBy?.uid ?? "",
+          performedByName: performedBy?.name ?? "",
+          location: loc,
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+
     // Reverse this expense's debit from its shift's cash drawer so deleting
     // a mis-entered payout doesn't leave expectedCash permanently understated.
     // Only applies if the shift is still open — once closed, expectedCash/
@@ -4137,6 +4334,86 @@ export async function deleteExpense(expenseId: string) {
     if (shiftSnap && shiftSnap.exists() && shiftSnap.data().status === "open") {
       tx.update(shiftRef!, { cashExpensesTotal: increment(-expense.amount) });
     }
+  });
+}
+
+// Edits a saved expense: category, note and amount. Rules:
+//  • Salary expenses are owned by the Salary page — not editable here.
+//  • Paid from a till: an amount change re-debits that shift's
+//    cashExpensesTotal, so it's only allowed while the shift is still open
+//    (a closed shift's expected cash/variance are frozen).
+//  • Shop use (from stock): items/qty stay locked; the amount is edited per
+//    line (lineAmounts, same order as stockItems) and the total is their sum.
+export async function updateExpense(
+  expenseId: string,
+  patch: { category?: ExpenseCategory; note?: string; amount?: number; lineAmounts?: number[] },
+  performedBy: { uid: string; name: string }
+) {
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const expenseRef = doc(db, "expenses", expenseId);
+
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(expenseRef);
+    if (!snap.exists()) throw new Error("Expense not found");
+    const before = snap.data() as any;
+    if (before.linkedSalaryPaymentId) {
+      throw new Error("Salary expenses are managed from the Salary page.");
+    }
+    const shiftRef = before.shiftId ? doc(db, "shifts", before.shiftId) : null;
+    const shiftSnap = shiftRef ? await tx.get(shiftRef) : null;
+
+    const update: Record<string, any> = {};
+    if (patch.category !== undefined) {
+      if (!String(patch.category).trim()) throw new Error("Choose a category");
+      if (patch.category === "salaries") throw new Error("Salary expenses can only be created from the Salary page.");
+      update.category = patch.category;
+    }
+    if (patch.note !== undefined) update.note = patch.note.trim();
+
+    let newAmount: number | undefined;
+    if (before.source === "stock") {
+      if (patch.lineAmounts) {
+        const items = (before.stockItems || []) as any[];
+        if (patch.lineAmounts.length !== items.length) throw new Error("Item amounts don't match this expense's items.");
+        const newItems = items.map((it, i) => {
+          const a = patch.lineAmounts![i];
+          if (!Number.isFinite(a) || a < 0) throw new Error(`Enter a valid amount for "${it.productName}".`);
+          return { ...it, amount: round2(a) };
+        });
+        newAmount = round2(newItems.reduce((s, it) => s + it.amount, 0));
+        update.stockItems = newItems;
+      }
+    } else if (patch.amount !== undefined) {
+      if (!Number.isFinite(patch.amount)) throw new Error("Enter a valid amount");
+      newAmount = round2(patch.amount);
+    }
+
+    if (newAmount !== undefined) {
+      if (newAmount <= 0) throw new Error("Expense amount must be greater than zero");
+      const delta = round2(newAmount - (before.amount || 0));
+      if (delta !== 0) {
+        if (shiftRef) {
+          if (!shiftSnap!.exists() || shiftSnap!.data().status !== "open") {
+            throw new Error(`${before.shiftNo ? `Shift ${before.shiftNo}` : "That shift"} is closed — this till payout's amount can no longer change.`);
+          }
+          tx.update(shiftRef, { cashExpensesTotal: increment(delta) });
+        }
+        update.amount = newAmount;
+      }
+    }
+
+    const changes = diffFields(before, update, ["category", "note", "amount"]);
+    if (changes.length === 0 && !update.stockItems) return { changed: false };
+
+    tx.update(expenseRef, { ...update, updatedAt: serverTimestamp(), updatedById: performedBy.uid, updatedByName: performedBy.name });
+    writeAuditLog(tx, {
+      collectionName: "expenses",
+      docId: expenseId,
+      label: before.expenseNo,
+      changes,
+      performedBy,
+    });
+    return { changed: true };
   });
 }
 

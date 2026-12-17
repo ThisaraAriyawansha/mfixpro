@@ -51,6 +51,7 @@ export type PermissionKey =
   | "finance.reviewShift"
   | "finance.addExpense"
   | "finance.deleteExpense"
+  | "finance.editExpense"
   | "salary.view"
   | "salary.manageConfig"
   | "salary.issue"
@@ -173,6 +174,9 @@ export const PERMISSION_CATALOG: PermissionDef[] = [
   { key: "finance.reviewShift", label: "Review a closed shift", module: "Finance", ruleEnforced: true },
   { key: "finance.addExpense", label: "Add an expense", module: "Finance", ruleEnforced: true },
   { key: "finance.deleteExpense", label: "Delete an expense", module: "Finance", ruleEnforced: true },
+  // Category / note / amount of a saved expense. Not stock qty — a shop-use
+  // expense's items stay locked (delete & re-add to change them).
+  { key: "finance.editExpense", label: "Edit a saved expense", module: "Finance", ruleEnforced: true },
 
   // Payroll data — single-owner collection (only the Salary page reads it),
   // so all four are safe to rule-enforce, same reasoning as GRN/Quotations.

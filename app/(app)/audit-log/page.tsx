@@ -14,6 +14,7 @@ const COLLECTION_LABELS: Record<string, string> = {
   grns: "GRN",
   stockTransfers: "Stock Transfer",
   stockOuts: "Stock Out",
+  expenses: "Expense",
   sales: "Sale",
   supplierPayments: "Supplier Payment",
 };

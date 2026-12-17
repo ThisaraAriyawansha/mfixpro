@@ -30,6 +30,8 @@ const REFERENCE_TYPE_OPTIONS = [
   { value: "supplier_return_replacement", label: "Supplier Replacement" },
   { value: "customer_return", label: "Customer Return" },
   { value: "customer_return_replacement", label: "Customer Replacement" },
+  { value: "expense", label: "Shop Use (Expense)" },
+  { value: "expense_reversal", label: "Shop Use Reversed" },
 ];
 
 function locationLabel(loc?: string) {

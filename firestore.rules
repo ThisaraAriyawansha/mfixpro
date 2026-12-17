@@ -173,7 +173,9 @@ service cloud.firestore {
         // customer return, sending a batch's units back to the supplier).
         allow update: if hasPerm('products.batch.edit') || hasPerm('grn.edit') ||
           hasPerm('supplierReturns.create') || hasPerm('customerReturns.create') ||
-          hasPerm('customerReturns.settle');
+          hasPerm('customerReturns.settle') ||
+          // Shop-use stock expenses take stock out of (and, on delete, back into) batches.
+          hasPerm('finance.addExpense') || hasPerm('finance.deleteExpense');
         allow delete: if hasPerm('products.batch.edit');
       }
       match /units/{unitId} {
@@ -429,6 +431,7 @@ service cloud.firestore {
         || (
           (
             hasPerm('finance.addExpense') || hasPerm('finance.deleteExpense') ||
+            hasPerm('finance.editExpense') ||
             hasPerm('salary.issue') || hasPerm('salary.delete')
           ) &&
           resource.data.status == 'open' &&
@@ -459,7 +462,7 @@ service cloud.firestore {
     match /expenses/{id} {
       allow read: if isAuth();
       allow create: if hasPerm('finance.addExpense');
-      allow update: if isAdminOrAbove();
+      allow update: if isAdminOrAbove() || hasPerm('finance.editExpense');
       allow delete: if hasPerm('finance.deleteExpense');
     }
 

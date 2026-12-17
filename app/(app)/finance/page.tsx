@@ -5,9 +5,11 @@ import {
   getShifts, getSalesByShift, reviewShift, adminCloseShift,
   getSales, getSaleItemsForSales, getSuppliers, getExpenses, addExpense, deleteExpense,
   getExpenseCategories, addExpenseCategory, deleteExpenseCategory, getCreditSales, getJobs,
+  addStockExpense, getProducts, getAvailableUnits, getBatches, updateExpense,
 } from "@/lib/firestore";
-import { ExpenseCategory, SALE_PAYMENT_METHOD_LABEL, salePaymentSplits, creditBalance } from "@/types";
-import { Search, Download, Wallet, X, TrendingUp, Receipt, Plus, Trash2, AlertTriangle, Settings2 } from "lucide-react";
+import { ExpenseCategory, Product, SALE_PAYMENT_METHOD_LABEL, salePaymentSplits, creditBalance } from "@/types";
+import { Search, Download, Wallet, X, TrendingUp, Receipt, Plus, Trash2, AlertTriangle, Settings2, Package, Pencil } from "lucide-react";
+import SearchableSelect from "@/components/ui/SearchableSelect";
 import Pagination from "@/components/ui/Pagination";
 import { rowsToCSV, downloadCSV } from "@/lib/csv";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
@@ -119,6 +121,7 @@ export default function FinancePage() {
   const canReview = can("finance.reviewShift");
   const canAddExpense = can("finance.addExpense");
   const canDeleteExpense = can("finance.deleteExpense");
+  const canEditExpense = can("finance.editExpense");
   // Role check, not the granular permission system — matches firestore.rules'
   // shifts force-close path, which trusts Admin/Super Admin outright (same
   // tier as shift deletion) rather than gating on a configurable permission.
@@ -631,6 +634,164 @@ export default function FinancePage() {
     [openShiftsForExpense, newExpenseShiftId]
   );
 
+  // "Shop use" mode: the expense is the shop's own stock used internally
+  // (e.g. a keyboard for the counter PC). addStockExpense() takes the items
+  // out of inventory and logs their cost price as the expense amount.
+  const [expenseMode, setExpenseMode] = useState<"paid" | "stock">("paid");
+  const [stockLoc, setStockLoc] = useState<"showroom" | "stores">("showroom");
+  const [stockProducts, setStockProducts] = useState<Product[]>([]);
+  const [stockProductId, setStockProductId] = useState("");
+  const [stockQty, setStockQty] = useState("1");
+  const [stockUnits, setStockUnits] = useState<{ id: string; serialNumber: string; costPrice?: number }[]>([]);
+  const [stockSerials, setStockSerials] = useState<string[]>([]);
+  const [loadingStockUnits, setLoadingStockUnits] = useState(false);
+  const [addingStockLine, setAddingStockLine] = useState(false);
+  // costTotal is a preview (FIFO from the batches right now); the server
+  // re-works the true cost on save. amount is what gets expensed — it starts
+  // at the cost and can be edited; only an edited amount is sent.
+  const [stockLines, setStockLines] = useState<
+    {
+      tempId: string; productId: string; productName: string; sku: string; qty: number; serialNumbers?: string[];
+      costTotal: number; sellingPrice: number; amount: string; edited: boolean;
+    }[]
+  >([]);
+  const stockCostTotal = stockLines.reduce((s, l) => s + l.costTotal, 0);
+  const stockAmountTotal = stockLines.reduce((s, l) => s + (Number(l.amount) || 0), 0);
+  const fmtRs = (n: number) => `Rs. ${n.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+
+  // FIFO cost of `qty` more units, skipping what's already queued in this expense.
+  const estimateFifoCost = async (productId: string, qty: number, skip: number) => {
+    const batches = (await getBatches(productId)) as any[];
+    let toSkip = skip;
+    let left = qty;
+    let cost = 0;
+    for (const b of batches.filter((b) => (b.location ?? "stores") === stockLoc)) {
+      let avail = b.remainingQty || 0;
+      const s = Math.min(toSkip, avail);
+      toSkip -= s;
+      avail -= s;
+      const take = Math.min(left, avail);
+      cost += take * (b.costPrice || 0);
+      left -= take;
+      if (left <= 0) break;
+    }
+    return Math.round(cost * 100) / 100;
+  };
+
+  useEffect(() => {
+    if (!showAddExpense || expenseMode !== "stock") return;
+    getProducts({ force: true }).then((p) => setStockProducts(p as Product[])).catch(() => {});
+  }, [showAddExpense, expenseMode]);
+
+  const stockField = stockLoc === "showroom" ? "showroomStock" : "storesStock";
+  const stockEligible = stockProducts.filter((p) => ((p as any)[stockField] || 0) > 0);
+  const stockSelected = stockProducts.find((p) => p.id === stockProductId);
+  // Qty already queued in this expense, so the "available" figure stays honest.
+  const queuedQty = (productId: string) => stockLines.filter((l) => l.productId === productId).reduce((s, l) => s + l.qty, 0);
+
+  useEffect(() => {
+    setStockProductId("");
+    setStockQty("1");
+    setStockSerials([]);
+    setStockLines([]);
+  }, [stockLoc]);
+
+  useEffect(() => {
+    setStockSerials([]);
+    if (!stockSelected?.trackSerial) { setStockUnits([]); return; }
+    setLoadingStockUnits(true);
+    getAvailableUnits(stockSelected.id, stockLoc).then((units) => {
+      setStockUnits(units as { id: string; serialNumber: string }[]);
+      setLoadingStockUnits(false);
+    });
+  }, [stockProductId, stockLoc]);
+
+  const handleAddStockLine = async () => {
+    setExpenseError("");
+    if (!stockSelected) { setExpenseError("Choose a product"); return; }
+    const base = {
+      tempId: Date.now().toString(),
+      productId: stockSelected.id, productName: stockSelected.name, sku: stockSelected.sku,
+      sellingPrice: stockSelected.sellingPrice || 0, edited: false,
+    };
+    if (stockSelected.trackSerial) {
+      const taken = stockLines.flatMap((l) => l.serialNumbers || []);
+      const picked = stockSerials.filter((s) => !taken.includes(s));
+      if (picked.length === 0) { setExpenseError("Select at least one serial number"); return; }
+      const costTotal = Math.round(
+        stockUnits.filter((u) => picked.includes(u.serialNumber)).reduce((s, u) => s + (u.costPrice || 0), 0) * 100
+      ) / 100;
+      setStockLines([...stockLines, { ...base, qty: picked.length, serialNumbers: picked, costTotal, amount: String(costTotal) }]);
+    } else {
+      const n = Number(stockQty);
+      const available = ((stockSelected as any)[stockField] || 0) - queuedQty(stockSelected.id);
+      if (!n || n <= 0 || !Number.isInteger(n)) { setExpenseError("Enter a whole-number quantity"); return; }
+      if (n > available) { setExpenseError(`Only ${available} available in ${stockLoc === "showroom" ? "Showroom" : "Stores"}`); return; }
+      setAddingStockLine(true);
+      try {
+        const costTotal = await estimateFifoCost(stockSelected.id, n, queuedQty(stockSelected.id));
+        setStockLines((prev) => [...prev, { ...base, qty: n, costTotal, amount: String(costTotal) }]);
+      } catch (err: any) {
+        setExpenseError(err?.message || "Couldn't load the cost price");
+        setAddingStockLine(false);
+        return;
+      }
+      setAddingStockLine(false);
+    }
+    setStockProductId("");
+    setStockQty("1");
+    setStockSerials([]);
+  };
+
+  const setStockLineAmount = (tempId: string, value: string) =>
+    setStockLines((prev) => prev.map((l) => (l.tempId === tempId ? { ...l, amount: value, edited: true } : l)));
+
+  const resetAddExpense = () => {
+    setShowAddExpense(false);
+    setNewExpenseAmount("");
+    setNewExpenseNote("");
+    setNewExpenseCategory("other");
+    setPaidFromDrawer(false);
+    setNewExpenseShiftId("");
+    setManagingCategories(false);
+    setAddingCategory(false);
+    setNewCategoryName("");
+    setExpenseMode("paid");
+    setStockLines([]);
+    setStockProductId("");
+    setStockQty("1");
+    setStockSerials([]);
+    setExpenseError("");
+  };
+
+  const handleAddStockExpense = async () => {
+    if (!user) return;
+    if (stockLines.length === 0) { setExpenseError("Add at least one item"); return; }
+    const bad = stockLines.find((l) => l.amount.trim() === "" || !(Number(l.amount) >= 0));
+    if (bad) { setExpenseError(`Enter a valid amount for "${bad.productName}"`); return; }
+    if (stockAmountTotal <= 0) { setExpenseError("Expense amount must be greater than zero"); return; }
+    setSavingExpense(true);
+    setExpenseError("");
+    try {
+      await addStockExpense({
+        category: newExpenseCategory,
+        note: newExpenseNote || undefined,
+        paidById: user.uid,
+        paidByName: userDisplayName || "Manager",
+        location: stockLoc,
+        items: stockLines.map((l) => ({
+          productId: l.productId, productName: l.productName, sku: l.sku, qty: l.qty, serialNumbers: l.serialNumbers,
+          ...(l.edited ? { amount: Number(l.amount) } : {}),
+        })),
+      });
+      resetAddExpense();
+      await reloadExpenses();
+    } catch (err: any) {
+      setExpenseError(err?.message || "Failed to add expense");
+    }
+    setSavingExpense(false);
+  };
+
   const reloadExpenses = async () => {
     const from = expFromDate ? new Date(`${expFromDate}T00:00:00`) : undefined;
     const to = expToDate ? new Date(`${expToDate}T23:59:59.999`) : undefined;
@@ -676,12 +837,7 @@ export default function FinancePage() {
           ? { shiftId: selectedDrawerShift.id, shiftNo: selectedDrawerShift.shiftNo }
           : {}),
       });
-      setShowAddExpense(false);
-      setNewExpenseAmount("");
-      setNewExpenseNote("");
-      setNewExpenseCategory("other");
-      setPaidFromDrawer(false);
-      setNewExpenseShiftId("");
+      resetAddExpense();
       await reloadExpenses();
     } catch (err: any) {
       setExpenseError(err?.message || "Failed to add expense");
@@ -689,11 +845,73 @@ export default function FinancePage() {
     setSavingExpense(false);
   };
 
+  // ─── Edit a saved expense ───
+  const [editingExpense, setEditingExpense] = useState<any | null>(null);
+  const [editCategory, setEditCategory] = useState<ExpenseCategory>("other");
+  const [editNote, setEditNote] = useState("");
+  const [editAmount, setEditAmount] = useState("");
+  const [editLineAmounts, setEditLineAmounts] = useState<string[]>([]);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState("");
+
+  const openEditExpense = (e: any) => {
+    setEditingExpense(e);
+    setEditCategory(e.category || "other");
+    setEditNote(e.note || "");
+    setEditAmount(String(e.amount ?? ""));
+    // Older stock lines may predate per-line amounts — fall back to their cost.
+    setEditLineAmounts(
+      (e.stockItems || []).map((it: any) =>
+        String(it.amount ?? it.costTotal ?? Math.round((it.costPrice || 0) * (it.qty || 0) * 100) / 100)
+      )
+    );
+    setEditError("");
+  };
+
+  const editIsStock = editingExpense?.source === "stock";
+  const editLineTotal = editLineAmounts.reduce((s, a) => s + (Number(a) || 0), 0);
+  // A deleted custom category is still shown for the expense being edited.
+  const editCategoryOptions = useMemo(() => {
+    if (!editingExpense) return addableCategories;
+    const cur = editingExpense.category;
+    return cur && !addableCategories.some((c) => c.value === cur)
+      ? [{ value: cur, label: EXPENSE_CATEGORY_LABEL[cur] || cur }, ...addableCategories]
+      : addableCategories;
+  }, [editingExpense, addableCategories]);
+
+  const handleSaveEdit = async () => {
+    if (!user || !editingExpense) return;
+    setEditError("");
+    let patch: { category: ExpenseCategory; note: string; amount?: number; lineAmounts?: number[] } = {
+      category: editCategory,
+      note: editNote,
+    };
+    if (editIsStock) {
+      const bad = editLineAmounts.findIndex((a) => a.trim() === "" || !(Number(a) >= 0));
+      if (bad >= 0) { setEditError(`Enter a valid amount for "${editingExpense.stockItems[bad].productName}"`); return; }
+      if (editLineTotal <= 0) { setEditError("Expense amount must be greater than zero"); return; }
+      patch.lineAmounts = editLineAmounts.map(Number);
+    } else {
+      const n = Number(editAmount);
+      if (!editAmount || !(n > 0)) { setEditError("Enter a valid amount"); return; }
+      patch.amount = n;
+    }
+    setSavingEdit(true);
+    try {
+      await updateExpense(editingExpense.id, patch, { uid: user.uid, name: userDisplayName || "Manager" });
+      setEditingExpense(null);
+      await reloadExpenses();
+    } catch (err: any) {
+      setEditError(err?.message || "Failed to save changes");
+    }
+    setSavingEdit(false);
+  };
+
   const handleDeleteExpense = async () => {
     if (!deleteExpenseId) return;
     setDeletingExpense(true);
     try {
-      await deleteExpense(deleteExpenseId);
+      await deleteExpense(deleteExpenseId, { uid: user?.uid ?? "", name: userDisplayName || "Manager" });
       setExpenses((prev) => prev.filter((e) => e.id !== deleteExpenseId));
       setDeleteExpenseId(null);
     } catch (err: any) {
@@ -709,7 +927,7 @@ export default function FinancePage() {
       Amount: e.amount,
       Note: e.note,
       "Paid By": e.paidByName,
-      Drawer: e.shiftNo || "",
+      Drawer: e.source === "stock" ? `From stock (${e.stockLocation === "showroom" ? "Showroom" : "Stores"})` : e.shiftNo || "",
       Date: e.createdAt,
     }));
     downloadCSV(`expenses-${expFromDate}_to_${expToDate}.csv`, rowsToCSV(rows));
@@ -1327,7 +1545,7 @@ export default function FinancePage() {
                   <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider">Paid By</th>
                   <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider">Drawer</th>
                   <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider">Date</th>
-                  {canDeleteExpense && <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider"></th>}
+                  {(canDeleteExpense || canEditExpense) && <th className="text-left px-4 py-3 text-xs text-zinc-500 font-medium uppercase tracking-wider"></th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-50">
@@ -1343,13 +1561,26 @@ export default function FinancePage() {
                       <td className="px-4 py-3 font-medium">Rs. {e.amount?.toLocaleString()}</td>
                       <td className="px-4 py-3 text-zinc-600">{e.note || "—"}</td>
                       <td className="px-4 py-3 text-zinc-600">{e.paidByName}</td>
-                      <td className="px-4 py-3 text-zinc-500 text-xs">{e.shiftNo || "—"}</td>
+                      <td className="px-4 py-3 text-zinc-500 text-xs">
+                        {e.source === "stock" ? (
+                          <span className="inline-flex items-center gap-1 text-blue-600"><Package size={11} /> From stock</span>
+                        ) : e.shiftNo || "—"}
+                      </td>
                       <td className="px-4 py-3 text-zinc-500 text-xs">{formatDate(e.createdAt)}</td>
-                      {canDeleteExpense && (
+                      {(canDeleteExpense || canEditExpense) && (
                         <td className="px-4 py-3">
-                          <button onClick={() => setDeleteExpenseId(e.id)} className="text-zinc-300 hover:text-red-500 transition-colors">
-                            <Trash2 size={14} />
-                          </button>
+                          <div className="flex items-center gap-3">
+                            {canEditExpense && !e.linkedSalaryPaymentId && (
+                              <button onClick={() => openEditExpense(e)} className="text-zinc-300 hover:text-ink transition-colors" aria-label="Edit expense">
+                                <Pencil size={14} />
+                              </button>
+                            )}
+                            {canDeleteExpense && (
+                              <button onClick={() => setDeleteExpenseId(e.id)} className="text-zinc-300 hover:text-red-500 transition-colors" aria-label="Delete expense">
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </div>
                         </td>
                       )}
                     </tr>
@@ -1366,12 +1597,28 @@ export default function FinancePage() {
       {/* Add expense modal */}
       {showAddExpense && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-          <div className="bg-white rounded-xl w-full max-w-sm mx-4">
+          <div className={`bg-white rounded-xl w-full ${expenseMode === "stock" ? "max-w-lg sm:max-w-xl lg:max-w-2xl" : "max-w-sm sm:max-w-md"} mx-3 sm:mx-4 max-h-[90vh] overflow-y-auto transition-[max-width] duration-200`}>
             <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-100">
               <h2 className="font-prata text-base">Add Expense</h2>
-              <button onClick={() => { setShowAddExpense(false); setPaidFromDrawer(false); setNewExpenseShiftId(""); setManagingCategories(false); setAddingCategory(false); setNewCategoryName(""); }}><X size={16} className="text-zinc-400" /></button>
+              <button onClick={resetAddExpense}><X size={16} className="text-zinc-400" /></button>
             </div>
             <div className="p-4 space-y-3">
+              <div className="grid grid-cols-2 gap-1 p-1 bg-zinc-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => { setExpenseMode("paid"); setExpenseError(""); }}
+                  className={`text-xs py-1.5 rounded-md transition-colors ${expenseMode === "paid" ? "bg-white shadow-sm text-ink font-medium" : "text-zinc-500"}`}
+                >
+                  Paid expense
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setExpenseMode("stock"); setPaidFromDrawer(false); setNewExpenseShiftId(""); setExpenseError(""); }}
+                  className={`text-xs py-1.5 rounded-md transition-colors inline-flex items-center justify-center gap-1 ${expenseMode === "stock" ? "bg-white shadow-sm text-ink font-medium" : "text-zinc-500"}`}
+                >
+                  <Package size={12} /> Shop use (from stock)
+                </button>
+              </div>
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="text-xs text-zinc-500 block">Category</label>
@@ -1441,14 +1688,131 @@ export default function FinancePage() {
                   </select>
                 )}
               </div>
-              <div>
-                <label className="text-xs text-zinc-500 mb-1 block">Amount</label>
-                <input type="number" min={0} autoFocus className="nexora-input" placeholder="0" value={newExpenseAmount} onChange={(e) => setNewExpenseAmount(e.target.value)} />
-              </div>
+              {expenseMode === "stock" ? (
+                <div className="space-y-3">
+                  <div>
+                    <label className="text-xs text-zinc-500 mb-1 block">Take from</label>
+                    <div className="flex gap-2">
+                      <button type="button" onClick={() => setStockLoc("showroom")} className={`nexora-btn text-xs ${stockLoc === "showroom" ? "nexora-btn-primary" : "nexora-btn-outline"}`}>Showroom</button>
+                      <button type="button" onClick={() => setStockLoc("stores")} className={`nexora-btn text-xs ${stockLoc === "stores" ? "nexora-btn-primary" : "nexora-btn-outline"}`}>Stores</button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-xs text-zinc-500 mb-1 block">Product</label>
+                    <SearchableSelect
+                      value={stockProductId}
+                      onChange={setStockProductId}
+                      placeholder="Search a product (e.g. keyboard)"
+                      options={stockEligible.map((p) => ({
+                        id: p.id,
+                        label: `${p.name} — ${((p as any)[stockField] || 0) - queuedQty(p.id)} available`,
+                        sublabel: p.sku,
+                      }))}
+                    />
+                  </div>
+                  {stockSelected?.trackSerial ? (
+                    <div>
+                      <label className="text-xs text-zinc-500 mb-1 block">Serial numbers — {stockSerials.length} selected</label>
+                      {loadingStockUnits ? (
+                        <p className="text-xs text-zinc-400 py-1">Loading…</p>
+                      ) : stockUnits.length === 0 ? (
+                        <p className="text-xs text-zinc-400 py-1">No serialized units available here.</p>
+                      ) : (
+                        <div className="max-h-36 overflow-y-auto space-y-1 border border-zinc-200 rounded-lg p-2">
+                          {stockUnits
+                            .filter((u) => !stockLines.some((l) => l.serialNumbers?.includes(u.serialNumber)))
+                            .map((u) => (
+                              <label key={u.id} className="flex items-center gap-2 text-xs font-mono px-1 py-1 rounded hover:bg-zinc-50 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={stockSerials.includes(u.serialNumber)}
+                                  onChange={() => setStockSerials((s) => (s.includes(u.serialNumber) ? s.filter((x) => x !== u.serialNumber) : [...s, u.serialNumber]))}
+                                />
+                                {u.serialNumber}
+                              </label>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : stockSelected ? (
+                    <div>
+                      <label className="text-xs text-zinc-500 mb-1 block">Quantity</label>
+                      <input type="number" min={1} step={1} className="nexora-input" value={stockQty} onChange={(e) => setStockQty(e.target.value)} />
+                    </div>
+                  ) : null}
+                  <button type="button" onClick={handleAddStockLine} disabled={!stockSelected || addingStockLine} className="nexora-btn nexora-btn-outline text-xs disabled:opacity-50">
+                    <Plus size={12} /> {addingStockLine ? "Adding…" : "Add item"}
+                  </button>
+                  {stockLines.length > 0 && (
+                    <div className="space-y-1.5">
+                      {stockLines.map((l) => (
+                        <div key={l.tempId} className="px-3 py-2 bg-zinc-50 rounded-lg space-y-2">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-sm text-ink truncate">{l.productName}</p>
+                              <p className="text-[11px] text-zinc-400 truncate">
+                                Qty {l.qty}{l.serialNumbers?.length ? ` · ${l.serialNumbers.join(", ")}` : ""}
+                              </p>
+                            </div>
+                            <button type="button" onClick={() => setStockLines(stockLines.filter((x) => x.tempId !== l.tempId))} className="text-zinc-300 hover:text-red-500 mt-0.5">
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 items-end">
+                            <div>
+                              <p className="text-[10px] text-zinc-400 uppercase tracking-wider">Cost price</p>
+                              <p className="text-xs text-ink">{fmtRs(l.qty ? l.costTotal / l.qty : 0)}<span className="text-zinc-400"> /unit</span></p>
+                            </div>
+                            <div>
+                              <p className="text-[10px] text-zinc-400 uppercase tracking-wider">Selling price</p>
+                              <p className="text-xs text-ink">{fmtRs(l.sellingPrice)}<span className="text-zinc-400"> /unit</span></p>
+                            </div>
+                            <div className="col-span-2 sm:col-span-1">
+                              <label className="text-[10px] text-zinc-400 uppercase tracking-wider block">Expense amount</label>
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                className="nexora-input py-1 text-sm"
+                                value={l.amount}
+                                onChange={(e) => setStockLineAmount(l.tempId, e.target.value)}
+                              />
+                            </div>
+                          </div>
+                          {l.edited && Number(l.amount) !== l.costTotal && (
+                            <button
+                              type="button"
+                              onClick={() => setStockLines((prev) => prev.map((x) => (x.tempId === l.tempId ? { ...x, amount: String(x.costTotal), edited: false } : x)))}
+                              className="text-[11px] text-red-600 hover:underline"
+                            >
+                              Reset to cost ({fmtRs(l.costTotal)})
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      <div className="flex items-center justify-between px-3 pt-1">
+                        <span className="text-xs text-zinc-500">
+                          Total expense{stockAmountTotal !== stockCostTotal ? ` (cost ${fmtRs(stockCostTotal)})` : ""}
+                        </span>
+                        <span className="font-poppins font-semibold text-ink">{fmtRs(stockAmountTotal)}</span>
+                      </div>
+                    </div>
+                  )}
+                  <p className="text-[11px] text-zinc-400">
+                    These items are removed from stock. The expense amount starts at the cost price and you can change it. If you don&apos;t change it, the exact cost from the stock batches is used when you save.
+                  </p>
+                </div>
+              ) : (
+                <div>
+                  <label className="text-xs text-zinc-500 mb-1 block">Amount</label>
+                  <input type="number" min={0} autoFocus className="nexora-input" placeholder="0" value={newExpenseAmount} onChange={(e) => setNewExpenseAmount(e.target.value)} />
+                </div>
+              )}
               <div>
                 <label className="text-xs text-zinc-500 mb-1 block">Note (optional)</label>
-                <input className="nexora-input" placeholder="e.g. July shop rent" value={newExpenseNote} onChange={(e) => setNewExpenseNote(e.target.value)} />
+                <input className="nexora-input" placeholder={expenseMode === "stock" ? "e.g. Keyboard for front counter PC" : "e.g. July shop rent"} value={newExpenseNote} onChange={(e) => setNewExpenseNote(e.target.value)} />
               </div>
+              {expenseMode === "paid" && (
               <div className="border-t border-zinc-100 pt-3">
                 <label className="flex items-center gap-2 text-xs text-zinc-600">
                   <input
@@ -1480,10 +1844,101 @@ export default function FinancePage() {
                   </div>
                 )}
               </div>
+              )}
               {expenseError && <p className="text-xs text-red-600">{expenseError}</p>}
-              <button onClick={handleAddExpense} disabled={savingExpense} className="nexora-btn nexora-btn-primary w-full justify-center">
+              <button
+                onClick={expenseMode === "stock" ? handleAddStockExpense : handleAddExpense}
+                disabled={savingExpense || (expenseMode === "stock" && stockLines.length === 0)}
+                className="nexora-btn nexora-btn-primary w-full justify-center disabled:opacity-60"
+              >
                 {savingExpense ? "Saving…" : "Add Expense"}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit expense modal */}
+      {editingExpense && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+          <div className={`bg-white rounded-xl w-full ${editIsStock ? "max-w-lg sm:max-w-xl lg:max-w-2xl" : "max-w-sm sm:max-w-md"} mx-3 sm:mx-4 max-h-[90vh] overflow-y-auto`}>
+            <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-100">
+              <h2 className="font-prata text-base">Edit {editingExpense.expenseNo}</h2>
+              <button onClick={() => setEditingExpense(null)}><X size={16} className="text-zinc-400" /></button>
+            </div>
+            <div className="p-4 space-y-3">
+              <div>
+                <label className="text-xs text-zinc-500 mb-1 block">Category</label>
+                <select className="nexora-input" value={editCategory} onChange={(e) => setEditCategory(e.target.value as ExpenseCategory)}>
+                  {editCategoryOptions.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+                </select>
+              </div>
+
+              {editIsStock ? (
+                <div className="space-y-1.5">
+                  <label className="text-xs text-zinc-500 block">
+                    Items taken from {editingExpense.stockLocation === "showroom" ? "Showroom" : "Stores"} stock
+                  </label>
+                  {(editingExpense.stockItems || []).map((it: any, i: number) => {
+                    const cost = it.costTotal ?? Math.round((it.costPrice || 0) * (it.qty || 0) * 100) / 100;
+                    return (
+                      <div key={i} className="px-3 py-2 bg-zinc-50 rounded-lg space-y-2">
+                        <div>
+                          <p className="text-sm text-ink truncate">{it.productName}</p>
+                          <p className="text-[11px] text-zinc-400 truncate">
+                            Qty {it.qty}{it.serialNumbers?.length ? ` · ${it.serialNumbers.join(", ")}` : ""}
+                          </p>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 items-end">
+                          <div>
+                            <p className="text-[10px] text-zinc-400 uppercase tracking-wider">Cost</p>
+                            <p className="text-xs text-ink">{fmtRs(cost)}</p>
+                          </div>
+                          <div>
+                            <label className="text-[10px] text-zinc-400 uppercase tracking-wider block">Expense amount</label>
+                            <input
+                              type="number"
+                              min={0}
+                              step="0.01"
+                              className="nexora-input py-1 text-sm"
+                              value={editLineAmounts[i] ?? ""}
+                              onChange={(e) => setEditLineAmounts((prev) => prev.map((a, j) => (j === i ? e.target.value : a)))}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div className="flex items-center justify-between px-3 pt-1">
+                    <span className="text-xs text-zinc-500">Total expense</span>
+                    <span className="font-poppins font-semibold text-ink">{fmtRs(editLineTotal)}</span>
+                  </div>
+                  <p className="text-[11px] text-zinc-400">Items and quantities can&apos;t be changed. To change them, delete this expense (the stock goes back) and add it again.</p>
+                </div>
+              ) : (
+                <div>
+                  <label className="text-xs text-zinc-500 mb-1 block">Amount</label>
+                  <input type="number" min={0} className="nexora-input" value={editAmount} onChange={(e) => setEditAmount(e.target.value)} />
+                  {editingExpense.shiftNo && (
+                    <p className="text-[11px] text-zinc-400 mt-1">
+                      Paid from {editingExpense.shiftNo}&apos;s till — changing the amount updates that shift&apos;s expected cash (only while the shift is open).
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div>
+                <label className="text-xs text-zinc-500 mb-1 block">Note</label>
+                <input className="nexora-input" value={editNote} onChange={(e) => setEditNote(e.target.value)} />
+              </div>
+
+              {editError && <p className="text-xs text-red-600">{editError}</p>}
+              <div className="flex gap-2">
+                <button onClick={() => setEditingExpense(null)} className="nexora-btn nexora-btn-outline flex-1 justify-center">Cancel</button>
+                <button onClick={handleSaveEdit} disabled={savingEdit} className="nexora-btn nexora-btn-primary flex-1 justify-center disabled:opacity-60">
+                  {savingEdit ? "Saving…" : "Save changes"}
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1492,7 +1947,11 @@ export default function FinancePage() {
       <ConfirmDialog
         open={!!deleteExpenseId}
         title="Delete expense?"
-        message="This expense will be permanently removed. This action cannot be undone."
+        message={
+          expenses.find((e) => e.id === deleteExpenseId)?.source === "stock"
+            ? "This shop-use expense will be removed and its items put back into stock. This action cannot be undone."
+            : "This expense will be permanently removed. This action cannot be undone."
+        }
         loading={deletingExpense}
         onConfirm={handleDeleteExpense}
         onCancel={() => setDeleteExpenseId(null)}
