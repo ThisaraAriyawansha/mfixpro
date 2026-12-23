@@ -9,6 +9,7 @@ import { useCustomerSearch } from "@/hooks/useCustomerSearch";
 import BillPrint from "@/components/pos/BillPrint";
 import { useReactToPrint } from "react-to-print";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import SearchableSelect from "@/components/ui/SearchableSelect";
 import { downloadElementAsPdf, getElementPdfBase64 } from "@/lib/pdf";
 import AccessRestricted from "@/components/ui/AccessRestricted";
 import RefreshButton from "@/components/ui/RefreshButton";
@@ -1105,23 +1106,25 @@ export default function SalesPage() {
                 }}
               />
             </div>
-            <select
-              className="nexora-input w-auto"
+            <SearchableSelect
+              className="w-56"
+              options={[{ id: "", label: "All categories" }, ...mainCats.map(c => ({ id: c.id, label: c.name }))]}
               value={filterMainCat}
-              onChange={e => { setFilterMainCat(e.target.value); setFilterSubCat(""); }}
-            >
-              <option value="">All categories</option>
-              {mainCats.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
-            <select
-              className="nexora-input w-auto"
+              onChange={id => { setFilterMainCat(id); setFilterSubCat(""); }}
+              placeholder="All categories"
+              searchPlaceholder="Search categories…"
+              emptyText="No categories found"
+            />
+            <SearchableSelect
+              className="w-56"
+              options={[{ id: "", label: "All subcategories" }, ...filterSubCatOptions.map(c => ({ id: c.id, label: c.name }))]}
               value={filterSubCat}
-              onChange={e => setFilterSubCat(e.target.value)}
+              onChange={setFilterSubCat}
               disabled={!filterMainCat}
-            >
-              <option value="">All subcategories</option>
-              {filterSubCatOptions.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
+              placeholder="All subcategories"
+              searchPlaceholder="Search subcategories…"
+              emptyText="No subcategories found"
+            />
             {(filterMainCat || filterSubCat) && (
               <button
                 onClick={() => { setFilterMainCat(""); setFilterSubCat(""); }}

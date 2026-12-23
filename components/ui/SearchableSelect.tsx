@@ -17,6 +17,9 @@ interface SearchableSelectProps {
   searchPlaceholder?: string;
   /** Blocks native form submission while nothing is selected. */
   required?: boolean;
+  disabled?: boolean;
+  /** Extra classes for the outer wrapper (e.g. width). */
+  className?: string;
 }
 
 export default function SearchableSelect({
@@ -27,6 +30,8 @@ export default function SearchableSelect({
   emptyText = "No matches",
   searchPlaceholder = "Search by name or SKU…",
   required = false,
+  disabled = false,
+  className = "",
 }: SearchableSelectProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -52,7 +57,7 @@ export default function SearchableSelect({
   );
 
   return (
-    <div className="relative" ref={containerRef}>
+    <div className={`relative ${className}`} ref={containerRef}>
       {required && (
         // Invisible input so the browser's native "required" validation applies.
         <input
@@ -67,8 +72,9 @@ export default function SearchableSelect({
       )}
       <button
         type="button"
-        onClick={() => setOpen((o) => !o)}
-        className="nexora-input w-full flex items-center justify-between text-left gap-2"
+        onClick={() => !disabled && setOpen((o) => !o)}
+        disabled={disabled}
+        className="nexora-input w-full flex items-center justify-between text-left gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
       >
         <span className={`truncate ${selected ? "text-ink" : "text-zinc-400"}`}>
           {selected ? selected.label : placeholder}
@@ -76,7 +82,7 @@ export default function SearchableSelect({
         <ChevronDown size={14} className="text-zinc-400 shrink-0" />
       </button>
 
-      {open && (
+      {open && !disabled && (
         <div className="absolute z-20 mt-1 w-full bg-white border border-zinc-200 rounded-lg shadow-lg max-h-64 flex flex-col">
           <div className="relative p-2 border-b border-zinc-100 shrink-0">
             <Search size={13} className="absolute left-5 top-1/2 -translate-y-1/2 text-zinc-400" />
