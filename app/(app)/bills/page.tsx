@@ -360,11 +360,17 @@ export default function BillsPage() {
         : creditFilter === "overdue" ? isCreditOverdue(s)
         : true
     )
-    .filter(
-      (s) =>
-        s.invoiceNo?.toLowerCase().includes(search.toLowerCase()) ||
-        s.customerName?.toLowerCase().includes(search.toLowerCase())
-    );
+    .filter((s) => {
+      const q = search.trim().toLowerCase();
+      if (!q) return true;
+      const qDigits = q.replace(/\D/g, "");
+      return (
+        s.invoiceNo?.toLowerCase().includes(q) ||
+        s.customerName?.toLowerCase().includes(q) ||
+        s.customerPhone?.toLowerCase().includes(q) ||
+        (qDigits.length >= 3 && !!s.customerPhone && s.customerPhone.replace(/\D/g, "").includes(qDigits))
+      );
+    });
   const filtered = beforeMethod
     .filter((s) => methodFilter === "all" || saleMethodAmount(s, methodFilter) > 0)
     .sort((a, b) => {
@@ -463,7 +469,7 @@ export default function BillsPage() {
             <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
             <input
               className="nexora-input pl-9 w-full"
-              placeholder="Search invoice no. or customer…"
+              placeholder="Search invoice no., customer or phone…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
